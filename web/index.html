@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>ImgResizer — 本地图片压印台</title>
+<style>/*__FONTS_CSS__*/</style>
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<div class="page">
+  <header class="masthead">
+    <div class="masthead-top">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="32" height="32" fill="none">
+            <rect x="1" y="1" width="30" height="30" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M1 9V1h8M23 1h8v8M31 23v8h-8M9 31H1v-8" stroke="currentColor" stroke-width="2.5"/>
+            <path d="M9 12h6M9 12v8M23 20h-6M23 20v-8" stroke="currentColor" stroke-width="1.5"/>
+            <rect x="14" y="14" width="4" height="4" fill="#e4462a"/>
+          </svg>
+        </span>
+        <span class="brand-name">IMGRESIZER</span>
+        <span class="brand-divider" aria-hidden="true">/</span>
+        <span class="brand-sub">本地图片压印台</span>
+      </div>
+      <div class="masthead-meta">
+        <span class="pill pill-local"><i aria-hidden="true"></i> 本地处理 · 0 上传</span>
+        <div class="lang-seg" id="langSeg" role="group" aria-label="界面语言">
+          <button type="button" data-lang="auto" title="跟随浏览器语言">AUTO</button>
+          <button type="button" data-lang="zh-CN" title="简体中文">ZH</button>
+          <button type="button" data-lang="en" title="English">EN</button>
+          <button type="button" data-lang="es" title="Español">ES</button>
+        </div>
+        <span class="edition">WASM · EDITION 02</span>
+      </div>
+    </div>
+
+    <div class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow"><span>RESIZE</span><span>CONVERT</span><span>STRIP EXIF</span></p>
+        <h1>把大图，压到<span class="accent">刚好</span>的尺寸。</h1>
+        <p class="lede">选中一个文件夹，全选，设定规则，剩下的交给浏览器。图片不会离开这台电脑。</p>
+      </div>
+      <aside class="hero-recipe" aria-label="当前处理规则">
+        <div class="recipe-kicker"><span>当前配方</span><span>RECIPE</span></div>
+        <div class="recipe-line" id="heroRecipe">短边 1920 px</div>
+        <div class="recipe-sub" id="heroRecipeSub">保持原格式 · 质量 82 · 同目录 _1920</div>
+        <div class="recipe-ruler" aria-hidden="true"><span class="recipe-ruler-mark"></span></div>
+      </aside>
+    </div>
+  </header>
+
+  <div class="compat" id="compatWarning" hidden role="alert">
+    <b id="compatTitle">当前浏览器不支持目录写入。</b>
+    <span id="compatText">已切换为“导入 → 处理 → 导出”模式：从相册或文件选择图片，导出为 ZIP 下载或分享，不写回原目录。</span>
+  </div>
+
+  <main class="workspace">
+    <!-- ============================= 设置 ============================= -->
+    <aside class="panel settings" id="settingsPanel" aria-label="处理设置">
+      <div class="panel-head">
+        <span class="panel-title">处理规则</span>
+        <span class="panel-code">RECIPE / 04 STEPS</span>
+        <button class="sheet-close" id="settingsSheetClose" type="button">完成</button>
+      </div>
+
+      <div class="settings-scroll">
+      <div class="preset-block">
+        <div class="preset-row">
+          <label for="presetSelect">配方</label>
+          <select id="presetSelect" aria-label="选择配方"></select>
+          <button id="presetSaveBtn" type="button" title="将当前设置另存为配方">保存…</button>
+          <button id="presetDeleteBtn" type="button" title="删除当前自定义配方" disabled>删除</button>
+        </div>
+        <form class="preset-form" id="presetForm" hidden>
+          <input id="presetName" type="text" maxlength="24" placeholder="配方名称（最多 24 字）" autocomplete="off" aria-label="新配方名称">
+          <button type="submit" class="preset-ok">保存</button>
+          <button type="button" id="presetFormCancel">取消</button>
+        </form>
+        <div class="preset-foot">
+          <span class="save-indicator" id="saveIndicator" aria-live="polite"><i aria-hidden="true"></i><span id="saveIndicatorText">设置已自动保存</span></span>
+        </div>
+      </div>
+
+      <section class="setting-block">
+        <div class="block-head">
+          <span class="num">01</span>
+          <h2>尺寸规则</h2>
+          <span class="hint">RESIZE</span>
+        </div>
+        <div class="seg seg-mode" id="modeSeg" role="tablist" aria-label="缩放模式">
+          <button type="button" data-mode="short_edge" class="active">短边</button>
+          <button type="button" data-mode="long_edge">长边</button>
+          <button type="button" data-mode="fit">限定框</button>
+          <button type="button" data-mode="percent">百分比</button>
+          <button type="button" data-mode="none">不缩放</button>
+        </div>
+
+        <div class="mode-fields">
+          <div class="field" data-mode="short_edge long_edge">
+            <label for="edgeValue" id="edgeLabel">短边目标</label>
+            <div class="input-unit">
+              <input id="edgeValue" type="number" min="1" step="1" inputmode="numeric" value="1920" autocomplete="off">
+              <span>px</span>
+            </div>
+            <div class="chips" id="edgeChips" aria-label="常用像素"></div>
+          </div>
+
+          <div class="field" data-mode="fit" hidden>
+            <label>限定在框内（留空 = 不限制）</label>
+            <div class="fit-inputs">
+              <div class="input-unit"><input id="fitW" type="number" min="1" step="1" inputmode="numeric" placeholder="宽" autocomplete="off"><span>W</span></div>
+              <i aria-hidden="true">×</i>
+              <div class="input-unit"><input id="fitH" type="number" min="1" step="1" inputmode="numeric" placeholder="高" autocomplete="off"><span>H</span></div>
+            </div>
+          </div>
+
+          <div class="field" data-mode="percent" hidden>
+            <label for="percentValue">缩放比例</label>
+            <div class="input-unit">
+              <input id="percentValue" type="number" min="1" max="1000" step="1" inputmode="numeric" value="50" autocomplete="off">
+              <span>%</span>
+            </div>
+            <div class="chips" id="percentChips" aria-label="常用比例">
+              <button type="button" data-val="25">25%</button>
+              <button type="button" data-val="50">50%</button>
+              <button type="button" data-val="75">75%</button>
+            </div>
+          </div>
+
+          <p class="field-note" data-mode="none" hidden>不改像素尺寸，只转换格式并剥离 EXIF 等元数据。</p>
+        </div>
+
+        <label class="toggle">
+          <input id="noUpscale" type="checkbox" checked>
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span class="toggle-text">不放大<small>小于目标时保持原尺寸</small></span>
+        </label>
+
+        <div class="specimen" aria-live="polite">
+          <span class="specimen-label">样例 4:3</span>
+          <span class="specimen-calc"><b>4000 × 3000</b><i aria-hidden="true">→</i><b class="out" id="dimExampleOut">2560 × 1920</b></span>
+        </div>
+      </section>
+
+      <section class="setting-block">
+        <div class="block-head">
+          <span class="num">02</span>
+          <h2>格式与质量</h2>
+          <span class="hint">FORMAT</span>
+        </div>
+        <div class="format-grid" id="formatSeg" role="radiogroup" aria-label="输出格式">
+          <button type="button" data-format="keep" class="active"><b>保持</b><small>原格式</small></button>
+          <button type="button" data-format="jpeg"><b>JPEG</b><small>有损 · 通用</small></button>
+          <button type="button" data-format="png"><b>PNG</b><small>无损 · 透明</small></button>
+          <button type="button" data-format="webp"><b>WebP</b><small>有损 · 更小</small></button>
+        </div>
+
+        <div class="quality-row" id="qualityRow">
+          <div class="quality-head">
+            <label for="qualityRange">编码质量</label>
+            <output for="qualityRange" id="qualityOut">82</output>
+          </div>
+          <input id="qualityRange" type="range" min="1" max="100" step="1" value="82">
+          <div class="quality-scale"><span>更小体积</span><span>更高画质</span></div>
+          <p class="field-note" id="qualityNote">JPEG / WebP 使用此质量；PNG 始终无损。</p>
+        </div>
+
+        <div class="png-row" id="pngRow" hidden>
+          <label for="pngCompression">PNG 压缩</label>
+          <select id="pngCompression" aria-label="PNG 压缩档位">
+            <option value="default">标准（均衡）</option>
+            <option value="fast">快速（编码更快，体积略大）</option>
+            <option value="best">最小体积（编码较慢）</option>
+          </select>
+        </div>
+
+        <div class="bg-row" id="bgRow">
+          <label for="bgColor">透明区域填底</label>
+          <div class="color-field">
+            <input id="bgColor" type="color" value="#ffffff">
+            <span id="bgHex">#FFFFFF</span>
+            <small>仅在输出 JPEG 时生效</small>
+          </div>
+        </div>
+
+        <div class="engine-row">
+          <div class="quality-head">
+            <label>处理引擎</label>
+            <span class="engine-hint" id="engineHint">原生优先 · 失败回退 WASM</span>
+          </div>
+          <div class="seg seg-engine" id="engineSeg" role="group" aria-label="处理引擎">
+            <button type="button" data-engine="auto" class="active">自动 · 原生优先</button>
+            <button type="button" data-engine="wasm">精细 · Lanczos3</button>
+          </div>
+          <p class="field-note" id="engineNote">自动模式优先调用浏览器原生编解码（更快、更省内存），TIFF 或原生失败时自动回退到 WASM Lanczos3。</p>
+        </div>
+      </section>
+
+      <section class="setting-block">
+        <div class="block-head">
+          <span class="num">03</span>
+          <h2>输出位置</h2>
+          <span class="hint">OUTPUT</span>
+        </div>
+        <div class="out-options" id="outputSeg" role="radiogroup" aria-label="输出位置">
+          <label class="out-card">
+            <input type="radio" name="outputMode" value="same" checked>
+            <span><b>同目录</b><small>原图旁边，加后缀</small></span>
+          </label>
+          <label class="out-card">
+            <input type="radio" name="outputMode" value="subfolder">
+            <span><b>子文件夹</b><small>集中收纳，不弄乱原图</small></span>
+          </label>
+        </div>
+
+        <div class="field-row" id="subfolderRow" hidden>
+          <label for="subfolderName">子文件夹名</label>
+          <input id="subfolderName" type="text" value="resized" spellcheck="false" autocomplete="off">
+        </div>
+
+        <div class="field-row">
+          <label for="suffixInput">文件名后缀</label>
+          <div class="suffix-field">
+            <input id="suffixInput" type="text" value="_1920" spellcheck="false" autocomplete="off">
+            <button type="button" id="suffixReset" title="按当前规则自动生成后缀">自动</button>
+          </div>
+        </div>
+
+        <label class="toggle">
+          <input id="recursiveToggle" type="checkbox">
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span class="toggle-text">包含子文件夹<small>递归读取，并保持目录结构</small></span>
+        </label>
+
+        <p class="field-note">重名自动追加 <code>_1</code>、<code>_2</code>，绝不覆盖已有文件。</p>
+      </section>
+
+      </div>
+
+      <section class="action-block">
+        <button id="startBtn" class="btn-primary btn-start" type="button" disabled>
+          <span class="btn-label" id="startLabel">开始处理</span>
+          <span class="btn-count" id="startCount">0 张</span>
+        </button>
+        <button id="cancelBtn" class="btn-ghost btn-cancel" type="button" hidden>停止处理</button>
+        <div class="action-meta">
+          <span id="actionSummary">选择文件夹后开始</span>
+          <button id="resetBtn" class="link-btn" type="button">恢复默认</button>
+        </div>
+        <div class="cache-line">
+          <span id="cacheInfo">缩略图缓存：0 B</span>
+          <button id="clearCacheBtn" class="link-btn" type="button" disabled>清除缓存</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ============================= 舞台 ============================= -->
+    <section class="stage" aria-label="图片列表">
+      <div class="stage-head">
+        <div class="folder-area">
+          <span class="folder-label">当前文件夹</span>
+          <div class="folder-name" id="folderName">尚未选择</div>
+        </div>
+        <div class="stage-stats" aria-live="polite">
+          <div><b id="statTotal">0</b><small>图片</small></div>
+          <div><b id="statSelected">0</b><small>已选</small></div>
+          <div><b id="statSize">0 B</b><small>已选原图</small></div>
+        </div>
+        <div class="stage-actions">
+          <div class="view-seg" id="viewSeg" role="group" aria-label="显示方式" hidden>
+            <button type="button" data-view="grid" class="active" aria-pressed="true" title="缩略图（封面墙）">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/><rect x="9.5" y="9.5" width="5" height="5"/></svg>
+              <span>缩略图</span>
+            </button>
+            <button type="button" data-view="list" aria-pressed="false" title="列表（账本视图）">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h12"/></svg>
+              <span>列表</span>
+            </button>
+          </div>
+          <button id="rescanBtn" class="btn-ghost" type="button" hidden>重新扫描</button>
+          <button id="changeFolderBtn" class="btn-ghost" type="button" hidden>更换文件夹</button>
+        </div>
+      </div>
+
+      <div class="summary-banner" id="summaryBanner" hidden role="status">
+        <div class="summary-stamp" id="summaryStamp">完成</div>
+        <div class="summary-text" id="summaryText"></div>
+        <div class="summary-actions" id="summaryActions" hidden>
+          <button id="exportZipBtn" class="summary-btn" type="button">下载 ZIP</button>
+          <button id="shareZipBtn" class="summary-btn summary-btn-ghost" type="button" hidden>分享</button>
+        </div>
+        <button class="summary-close" id="summaryClose" type="button" aria-label="关闭摘要">×</button>
+      </div>
+
+      <div class="progress-panel" id="progressPanel" hidden>
+        <div class="progress-top">
+          <span id="progressLabel">准备中…</span>
+          <span id="progressCount">0 / 0</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="progress-bottom">
+          <span id="progressFile">—</span>
+          <button id="cancelBtnMain" class="link-btn danger" type="button" hidden>停止</button>
+        </div>
+      </div>
+
+      <div class="grid-wrap" id="gridWrap" hidden>
+        <div class="thumb-grid" id="thumbGrid"></div>
+      </div>
+
+      <div class="table-wrap" id="tableWrap" hidden>
+        <table class="ledger">
+          <thead>
+            <tr>
+              <th class="col-check"><label class="check"><input id="selectAll" type="checkbox" aria-label="全选"><span></span></label></th>
+              <th class="col-file">文件</th>
+              <th class="col-dims">原始尺寸</th>
+              <th class="col-dims">输出尺寸</th>
+              <th class="col-size">体积</th>
+              <th class="col-status">状态</th>
+            </tr>
+          </thead>
+          <tbody id="fileRows"></tbody>
+        </table>
+      </div>
+
+      <div class="empty" id="emptyState">
+        <div class="empty-art" aria-hidden="true">
+          <div class="sheet">
+            <span class="sheet-label">CONTACT SHEET / 00</span>
+            <div class="sheet-grid">
+              <div class="cell c1"><span>01</span></div>
+              <div class="cell c2"><span>02</span></div>
+              <div class="cell c3"><span>03</span></div>
+              <div class="cell c4"><span>04</span></div>
+              <div class="cell c5"><span>05</span></div>
+              <div class="cell c6"><span>06</span></div>
+            </div>
+            <div class="sheet-foot"><span>4000 × 3000</span><span>→</span><span>2560 × 1920</span></div>
+          </div>
+          <span class="art-mark mark-a">+</span>
+          <span class="art-mark mark-b">+</span>
+        </div>
+        <div class="empty-copy">
+          <p class="eyebrow"><span>START HERE</span><span>01</span></p>
+          <h2 id="emptyTitle">先把一个文件夹<br>放到台面上。</h2>
+          <p id="emptyIntro">选择图片所在的目录。我们只读取其中的图片，处理结果写回同目录或子文件夹——全程在本机浏览器内完成。</p>
+          <div class="empty-actions">
+            <div class="empty-mode" id="dirModeActions">
+              <button id="pickBtn" class="btn-primary btn-large" type="button">
+                <span>选择图片文件夹</span><span class="arrow" aria-hidden="true">↗</span>
+              </button>
+              <button id="resumeBtn" class="btn-ghost btn-resume" type="button" hidden>继续上次文件夹：<b id="resumeName"></b></button>
+              <div class="recent-list" id="recentList" hidden></div>
+              <button id="importModeBtn" class="link-btn empty-switch" type="button">或导入图片文件（手机 / 平板模式，不写回原目录）</button>
+            </div>
+            <div class="empty-mode" id="importModeActions" hidden>
+              <input id="fileInput" type="file" multiple accept="image/*,.tif,.tiff" hidden>
+              <button id="importPickBtn" class="btn-primary btn-large" type="button">
+                <span>选择图片导入</span><span class="arrow" aria-hidden="true">↗</span>
+              </button>
+              <p class="import-note">适合手机、平板与无法写入目录的浏览器：导入 → 处理 → 导出 ZIP 或分享，不改动原文件。</p>
+              <button id="dirModeBtn" class="link-btn empty-switch" type="button">改用桌面文件夹模式（写回原目录）</button>
+            </div>
+          </div>
+          <ul class="empty-notes" id="emptyNotes">
+            <li>需要桌面版 Chrome / Edge（支持目录读写）</li>
+            <li>图片只在本机内存中处理，不会上传</li>
+            <li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================= 检视窗 ============================= -->
+    <aside class="panel inspector" id="inspectorPanel" aria-label="预览与 EXIF">
+      <div class="panel-head">
+        <span class="panel-title">检视窗</span>
+        <span class="panel-code">PREVIEW / EXIF</span>
+        <button class="sheet-close" id="inspectorSheetClose" type="button">完成</button>
+      </div>
+      <div class="inspector-scroll">
+      <div class="preview-frame" id="previewFrame">
+        <div class="preview-empty" id="previewEmpty">
+          <span class="frame-no">FRAME 00</span>
+          <p id="previewEmptyText">点选任意文件<br>在这里查看样张</p>
+        </div>
+        <img id="previewImg" alt="" hidden>
+        <span class="crop tl" aria-hidden="true"></span>
+        <span class="crop tr" aria-hidden="true"></span>
+        <span class="crop bl" aria-hidden="true"></span>
+        <span class="crop br" aria-hidden="true"></span>
+      </div>
+      <div class="preview-info" id="previewInfo" hidden>
+        <div class="preview-name" id="previewName"></div>
+        <div class="preview-path" id="previewPath"></div>
+        <dl class="preview-dl">
+          <div><dt>原始</dt><dd id="pvOrig">—</dd></div>
+          <div><dt>输出</dt><dd id="pvOut">—</dd></div>
+          <div><dt>格式</dt><dd id="pvFmt">—</dd></div>
+          <div><dt>文件名</dt><dd id="pvFile" class="mono">—</dd></div>
+          <div id="pvResultRow" hidden><dt>结果</dt><dd id="pvResult">—</dd></div>
+        </dl>
+        <div class="preview-stamp" id="pvStamp" hidden>完成</div>
+        <section class="exif-panel" id="exifPanel" aria-label="EXIF 元数据">
+          <div class="exif-head">
+            <h3>EXIF 元数据</h3>
+            <button id="exifToggle" class="link-btn" type="button" hidden>收起</button>
+          </div>
+          <div class="exif-body" id="exifBody"></div>
+          <p class="exif-note" id="exifNote"></p>
+        </section>
+      </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
+    <span>无网络请求 · 无遥测 · 图片不离开本机</span>
+    <span>Chrome / Edge · File System Access API</span>
+  </footer>
+</div>
+
+<div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
+
+<nav class="mobile-bar" id="mobileBar" aria-label="快捷操作" hidden>
+  <button id="mobileSettingsBtn" type="button" class="mb-btn">设置</button>
+  <button id="mobileInfoBtn" type="button" class="mb-btn" disabled>信息</button>
+  <button id="mobileExportBtn" type="button" class="mb-btn" hidden>导出 <b id="mobileExportCount">0</b></button>
+  <button id="mobileStartBtn" type="button" class="mb-btn mb-primary" disabled>开始 <b id="mobileStartCount">0</b></button>
+</nav>
+
+<!-- ============================= 大图预览 ============================= -->
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="大图预览">
+  <div class="lb-shell">
+    <header class="lb-head">
+      <div class="lb-title">
+        <span class="lb-no" id="lbNo">01 / 01</span>
+        <div class="lb-title-text">
+          <div class="lb-name" id="lbName"></div>
+          <div class="lb-meta" id="lbMeta"></div>
+        </div>
+      </div>
+      <div class="lb-tools">
+        <div class="lb-compare" id="lbCompare" hidden role="group" aria-label="对比原图与输出">
+          <button type="button" data-lb-src="orig" class="active">原图</button>
+          <button type="button" data-lb-src="out">输出结果</button>
+        </div>
+        <div class="lb-zoom" role="group" aria-label="缩放">
+          <button type="button" id="lbZoomOut" aria-label="缩小" title="缩小 (−)">−</button>
+          <button type="button" id="lbZoomFit" title="适应窗口 (0)">适应</button>
+          <button type="button" id="lbZoom100" title="原始像素 (1)">100%</button>
+          <button type="button" id="lbZoomIn" aria-label="放大" title="放大 (+)">+</button>
+          <span class="lb-zoom-label" id="lbZoomLabel">适应</span>
+        </div>
+        <button id="lbClose" class="lb-close" type="button" aria-label="关闭大图预览">×</button>
+      </div>
+    </header>
+    <div class="lb-stage" id="lbStage">
+      <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="上一张">‹</button>
+      <div class="lb-viewport" id="lbViewport">
+        <img id="lbImg" alt="" draggable="false" hidden>
+        <canvas id="lbCanvas" hidden aria-label="图片预览"></canvas>
+        <div class="lb-placeholder" id="lbPlaceholder" hidden></div>
+        <div class="lb-spinner" id="lbSpinner" hidden><i class="spinner"></i> 显影中…</div>
+      </div>
+      <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张">›</button>
+      <div class="lb-hint" id="lbHint">滚轮缩放 · 拖动平移 · 双击切换 100% · 单击空白处关闭 · ← → 切换 · Esc 关闭</div>
+    </div>
+    <footer class="lb-foot">
+      <div class="lb-caption" id="lbCaption"></div>
+      <div class="lb-actions">
+        <button id="lbInfoBtn" class="lb-btn" type="button">EXIF 信息</button>
+        <button id="lbSelectBtn" class="lb-btn" type="button">勾选此图</button>
+      </div>
+    </footer>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<script id="wasm-b64" type="application/octet-stream">__WASM_BASE64__</script>
+<script id="thumb-worker-src" type="text/plain">/*__THUMB_WORKER_JS__*/</script>
+<script id="worker-src" type="text/plain">/*__WORKER_JS__*/</script>
+<script>/*__I18N_JS__*/</script>
+<script>/*__APP_JS__*/</script>
+</body>
+</html>

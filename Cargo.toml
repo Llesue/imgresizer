@@ -1,0 +1,21 @@
+[package]
+name = "imgresizer-core"
+version = "0.1.0"
+edition = "2021"
+description = "WASM image resize / convert / metadata-strip core for ImgResizer Web"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+kamadak-exif = "0.6"
+serde_json = "1"
+fast_image_resize = { version = "6.2", features = ["image"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,5357 @@
+/* ImgResizer Web — UI controller
+ * File System Access write-back mode + local import/export mode,
+ * WASM/native hybrid worker pool, dedicated thumbnail worker, EXIF
+ * inspector, lightbox, presets, recent folders and offline thumb cache.
+ * All processing stays on this machine; nothing is uploaded.
+ */
+(() => {
+  "use strict";
+
+  const I18N = window.I18N || { t: (s) => s, apply: () => {} };
+  const t = I18N.t;
+
+  const SETTINGS_KEY = "imgresizer-web-settings-v1";
+  const PRESETS_KEY = "imgresizer-web-presets-v1";
+  const DB_NAME = "imgresizer-web";
+  const DB_VERSION = 3;
+  const SUPPORTED_EXT = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"]);
+  const INSPECT_BYTES = 256 * 1024;
+  const EXIF_BYTES = 1024 * 1024;
+  const INSPECT_CONCURRENCY = 4;
+  const INSPECT_WRITE_BATCH = 48;
+  const WALK_READ_CONCURRENCY = 8;
+  const GRID_RENDER_CHUNK = 80;
+  const INFLIGHT_PIXEL_BUDGET = 64_000_000;
+  const PREVIEW_MAX_SIDE = 720;
+  const PREVIEW_QUALITY = 0.86;
+  const DEFAULT_PREVIEW_HTML = t("点选任意文件<br>在这里查看样张");
+  const FORMAT_LABEL = { jpeg: "JPG", png: "PNG", webp: "WEBP", bmp: "BMP", gif: "GIF", tiff: "TIFF" };
+  const MIME_OUT = { jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+  const NATIVE_IN = new Set(["jpeg", "png", "webp", "bmp", "gif"]);
+  const NATIVE_OUT = new Set(["jpeg", "png", "webp"]);
+  const DEFAULTS = {
+    mode: "short_edge",
+    shortEdge: 1920,
+    longEdge: 2560,
+    fitW: 2560,
+    fitH: 2560,
+    percent: 50,
+    format: "keep",
+    quality: 82,
+    background: "#ffffff",
+    noUpscale: true,
+    outputMode: "same",
+    subfolder: "resized",
+    suffix: "_1920",
+    suffixEdited: false,
+    recursive: false,
+    engine: "auto",
+    pngCompression: "default",
+    view: "grid",
+    activePreset: "builtin:standard",
+  };
+  const RECIPE_KEYS = [
+    "mode", "shortEdge", "longEdge", "fitW", "fitH", "percent", "format", "quality",
+    "background", "noUpscale", "outputMode", "subfolder", "recursive", "engine",
+    "pngCompression", "suffixEdited", "suffix",
+  ];
+  const BUILTIN_PRESETS = [
+    {
+      id: "builtin:standard",
+      name: t("标准 1920"),
+      builtin: true,
+      recipe: {
+        mode: "short_edge", shortEdge: 1920, longEdge: 2560, fitW: 2560, fitH: 2560, percent: 50,
+        format: "keep", quality: 82, background: "#ffffff", noUpscale: true, outputMode: "same",
+        subfolder: "resized", recursive: false, engine: "auto", pngCompression: "default",
+        suffixEdited: false, suffix: "_1920",
+      },
+    },
+    {
+      id: "builtin:web",
+      name: t("网页 WebP 1600"),
+      builtin: true,
+      recipe: {
+        mode: "short_edge", shortEdge: 1600, longEdge: 2560, fitW: 2560, fitH: 2560, percent: 50,
+        format: "webp", quality: 78, background: "#ffffff", noUpscale: true, outputMode: "same",
+        subfolder: "resized", recursive: false, engine: "auto", pngCompression: "default",
+        suffixEdited: false, suffix: "_1600",
+      },
+    },
+    {
+      id: "builtin:thumb",
+      name: t("缩略图 800"),
+      builtin: true,
+      recipe: {
+        mode: "short_edge", shortEdge: 800, longEdge: 2560, fitW: 2560, fitH: 2560, percent: 50,
+        format: "keep", quality: 80, background: "#ffffff", noUpscale: true, outputMode: "subfolder",
+        subfolder: "thumbnails", recursive: false, engine: "auto", pngCompression: "default",
+        suffixEdited: false, suffix: "_800",
+      },
+    },
+  ];
+  const EDGE_CHIPS = {
+    short_edge: [720, 1080, 1440, 1920, 2560],
+    long_edge: [1280, 1920, 2560, 3840],
+  };
+  const ORIENT_LABELS = {
+    1: t("正常（不旋转）"), 2: t("水平镜像"), 3: t("旋转 180°"), 4: t("垂直镜像"),
+    5: t("转置（镜像后旋转 90°）"), 6: t("顺时针旋转 90°"), 7: t("逆时针旋转 90°（转置镜像）"),
+    8: t("逆时针旋转 90°"),
+  };
+  const THUMB_CACHE_VERSION = "t2";
+  const META_CACHE_VERSION = "i1";
+  const EXIF_CACHE_VERSION = "x2";
+  const THUMB_CACHE_LIMIT = 200 * 1024 * 1024;
+  const THUMB_CACHE_MIN_BUDGET = 32 * 1024 * 1024;
+  const THUMB_CACHE_QUOTA_RATIO = 0.05;
+  const THUMB_CACHE_TARGET_RATIO = 0.8;
+  const CACHE_MAX_IDLE_MS = 90 * 24 * 60 * 60 * 1000;
+  const CACHE_TOUCH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const THUMB_QUALITY = 0.74;
+
+  // ------------------------------------------------------------------ DOM
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    heroRecipe: $("heroRecipe"),
+    heroRecipeSub: $("heroRecipeSub"),
+    rulerMark: document.querySelector(".recipe-ruler-mark"),
+    compatWarning: $("compatWarning"),
+    compatTitle: $("compatTitle"),
+    compatText: $("compatText"),
+    presetSelect: $("presetSelect"),
+    presetSaveBtn: $("presetSaveBtn"),
+    presetDeleteBtn: $("presetDeleteBtn"),
+    presetForm: $("presetForm"),
+    presetName: $("presetName"),
+    presetFormCancel: $("presetFormCancel"),
+    saveIndicator: $("saveIndicator"),
+    saveIndicatorText: $("saveIndicatorText"),
+    modeSeg: $("modeSeg"),
+    edgeLabel: $("edgeLabel"),
+    edgeValue: $("edgeValue"),
+    edgeChips: $("edgeChips"),
+    fitW: $("fitW"),
+    fitH: $("fitH"),
+    percentValue: $("percentValue"),
+    percentChips: $("percentChips"),
+    noUpscale: $("noUpscale"),
+    dimExampleOut: $("dimExampleOut"),
+    formatSeg: $("formatSeg"),
+    qualityRow: $("qualityRow"),
+    qualityRange: $("qualityRange"),
+    qualityOut: $("qualityOut"),
+    qualityNote: $("qualityNote"),
+    pngRow: $("pngRow"),
+    pngCompression: $("pngCompression"),
+    bgRow: $("bgRow"),
+    bgColor: $("bgColor"),
+    bgHex: $("bgHex"),
+    engineSeg: $("engineSeg"),
+    engineHint: $("engineHint"),
+    engineNote: $("engineNote"),
+    outputSeg: $("outputSeg"),
+    subfolderRow: $("subfolderRow"),
+    subfolderName: $("subfolderName"),
+    suffixInput: $("suffixInput"),
+    suffixReset: $("suffixReset"),
+    recursiveToggle: $("recursiveToggle"),
+    startBtn: $("startBtn"),
+    startLabel: $("startLabel"),
+    startCount: $("startCount"),
+    cancelBtn: $("cancelBtn"),
+    actionSummary: $("actionSummary"),
+    resetBtn: $("resetBtn"),
+    langSeg: $("langSeg"),
+    cacheInfo: $("cacheInfo"),
+    clearCacheBtn: $("clearCacheBtn"),
+    folderName: $("folderName"),
+    statTotal: $("statTotal"),
+    statSelected: $("statSelected"),
+    statSize: $("statSize"),
+    rescanBtn: $("rescanBtn"),
+    changeFolderBtn: $("changeFolderBtn"),
+    summaryBanner: $("summaryBanner"),
+    summaryStamp: $("summaryStamp"),
+    summaryText: $("summaryText"),
+    summaryActions: $("summaryActions"),
+    exportZipBtn: $("exportZipBtn"),
+    shareZipBtn: $("shareZipBtn"),
+    summaryClose: $("summaryClose"),
+    progressPanel: $("progressPanel"),
+    progressLabel: $("progressLabel"),
+    progressCount: $("progressCount"),
+    progressFill: $("progressFill"),
+    progressFile: $("progressFile"),
+    cancelBtnMain: $("cancelBtnMain"),
+    viewSeg: $("viewSeg"),
+    gridWrap: $("gridWrap"),
+    thumbGrid: $("thumbGrid"),
+    tableWrap: $("tableWrap"),
+    selectAll: $("selectAll"),
+    fileRows: $("fileRows"),
+    emptyState: $("emptyState"),
+    emptyTitle: $("emptyTitle"),
+    emptyIntro: $("emptyIntro"),
+    emptyNotes: $("emptyNotes"),
+    dirModeActions: $("dirModeActions"),
+    importModeActions: $("importModeActions"),
+    pickBtn: $("pickBtn"),
+    resumeBtn: $("resumeBtn"),
+    resumeName: $("resumeName"),
+    recentList: $("recentList"),
+    importModeBtn: $("importModeBtn"),
+    dirModeBtn: $("dirModeBtn"),
+    importPickBtn: $("importPickBtn"),
+    fileInput: $("fileInput"),
+    previewFrame: $("previewFrame"),
+    previewEmpty: $("previewEmpty"),
+    previewEmptyText: $("previewEmptyText"),
+    previewImg: $("previewImg"),
+    previewInfo: $("previewInfo"),
+    previewName: $("previewName"),
+    previewPath: $("previewPath"),
+    pvOrig: $("pvOrig"),
+    pvOut: $("pvOut"),
+    pvFmt: $("pvFmt"),
+    pvFile: $("pvFile"),
+    pvResultRow: $("pvResultRow"),
+    pvResult: $("pvResult"),
+    pvStamp: $("pvStamp"),
+    exifPanel: $("exifPanel"),
+    exifToggle: $("exifToggle"),
+    exifBody: $("exifBody"),
+    exifNote: $("exifNote"),
+    mobileBar: $("mobileBar"),
+    mobileSettingsBtn: $("mobileSettingsBtn"),
+    mobileInfoBtn: $("mobileInfoBtn"),
+    mobileExportBtn: $("mobileExportBtn"),
+    mobileExportCount: $("mobileExportCount"),
+    mobileStartBtn: $("mobileStartBtn"),
+    mobileStartCount: $("mobileStartCount"),
+    sheetBackdrop: $("sheetBackdrop"),
+    settingsPanel: $("settingsPanel"),
+    inspectorPanel: $("inspectorPanel"),
+    settingsSheetClose: $("settingsSheetClose"),
+    inspectorSheetClose: $("inspectorSheetClose"),
+    lightbox: $("lightbox"),
+    lbNo: $("lbNo"),
+    lbName: $("lbName"),
+    lbMeta: $("lbMeta"),
+    lbCompare: $("lbCompare"),
+    lbZoomOut: $("lbZoomOut"),
+    lbZoomFit: $("lbZoomFit"),
+    lbZoom100: $("lbZoom100"),
+    lbZoomIn: $("lbZoomIn"),
+    lbZoomLabel: $("lbZoomLabel"),
+    lbClose: $("lbClose"),
+    lbStage: $("lbStage"),
+    lbPrev: $("lbPrev"),
+    lbNext: $("lbNext"),
+    lbViewport: $("lbViewport"),
+    lbImg: $("lbImg"),
+    lbCanvas: $("lbCanvas"),
+    lbPlaceholder: $("lbPlaceholder"),
+    lbSpinner: $("lbSpinner"),
+    lbHint: $("lbHint"),
+    lbCaption: $("lbCaption"),
+    lbInfoBtn: $("lbInfoBtn"),
+    lbSelectBtn: $("lbSelectBtn"),
+    toasts: $("toasts"),
+    wasmB64: $("wasm-b64"),
+    workerSrc: $("worker-src"),
+    thumbWorkerSrc: $("thumb-worker-src"),
+  };
+
+  const supportsFSA = typeof window.showDirectoryPicker === "function";
+  let wasmFailed = false;
+  let wasmReady = false;
+
+  // ---------------------------------------------------------------- state
+  let settings = loadSettings();
+  const state = {
+    dirHandle: null,
+    dirName: "",
+    items: [],
+    activeId: null,
+    status: "empty", // empty | scanning | ready | starting | processing
+    cancelRequested: false,
+    nextId: 1,
+    scanSeq: 0,
+    importMode: false,
+    thumbHits: 0,
+    thumbMisses: 0,
+    exifHits: 0,
+    inspectHits: 0,
+    inspectMisses: 0,
+    selCount: 0,
+    selBytes: 0,
+  };
+
+  let renderedChipMode = null;
+  let presetOptionsSig = "";
+  let previewToken = 0;
+  let previewUrl = null;
+  let previewTimer = 0;
+  let lastPreviewSig = null;
+  let exifCollapsed = false;
+  let exifRenderItemId = null;
+  let lastSavedAt = null;
+  let cacheStats = { bytes: 0, count: 0, metaCount: 0 };
+  let cacheStatsLoaded = false;
+  let thumbCacheBudget = THUMB_CACHE_LIMIT;
+  let thumbCacheBudgetOverridden = false;
+  let cacheMaintenancePromise = null;
+  let cacheTrimming = false;
+  let persistRequested = false;
+  let customPresets = loadPresets();
+  let recentDirs = [];
+
+  // Thumbnail grid state
+  let gridRenderGen = 0;
+  let thumbGen = 0;
+  let thumbQueue = [];
+  let thumbActive = 0;
+  let thumbObserver = null;
+  const thumbVisible = new Set();
+
+  // Lightbox state
+  const lb = {
+    open: false,
+    itemId: null,
+    zoomMode: "fit",
+    scale: 1,
+    fitScale: 1,
+    x: 0,
+    y: 0,
+    // animation targets (current values stay in scale/x/y for compatibility)
+    tscale: 1,
+    tx: 0,
+    ty: 0,
+    alpha: 0,
+    talpha: 0,
+    vx: 0,
+    vy: 0,
+    tau: 90,
+    raf: 0,
+    lastTs: 0,
+    vpLeft: 0, vpTop: 0, vpW: 0, vpH: 0, geoDirty: true,
+    hasImage: false,
+    gpuTexture: null,
+    gpuKey: "",
+    // A render batch is one image + source. Only a new batch may establish a
+    // fit view; texture upgrades inside a batch must not touch the viewport.
+    renderKey: "",
+    presentedKey: "",
+    viewLocked: false,
+    forceImg: false,
+    afterLoadActual: false,
+    naturalW: 0,
+    naturalH: 0,
+    src: "orig",
+    url: null,
+    loadToken: 0,
+    drag: null,
+    touch: null,
+    prevFocus: null,
+  };
+
+  // ----------------------------------------------------------- small utils
+  // One reusable collator: constructing Intl.Collator inside a sort comparator
+  // was O(n log n) object allocations on large directories.
+  const nameCollator = typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" })
+    : null;
+  const compareNames = (a, b) => nameCollator ? nameCollator.compare(a, b) : String(a).localeCompare(String(b));
+
+  function fmtNum(v) {
+    const r = Math.round(v * 100) / 100;
+    return String(r);
+  }
+
+  function buildAutoSuffix(s) {
+    switch (s.mode) {
+      case "short_edge": return s.shortEdge >= 1 ? `_${Math.round(s.shortEdge)}` : "";
+      case "long_edge": return s.longEdge >= 1 ? `_${Math.round(s.longEdge)}` : "";
+      case "fit": {
+        const hasW = s.fitW >= 1, hasH = s.fitH >= 1;
+        if (hasW && hasH) return `_${Math.round(s.fitW)}x${Math.round(s.fitH)}`;
+        if (hasW) return `_${Math.round(s.fitW)}w`;
+        if (hasH) return `_${Math.round(s.fitH)}h`;
+        return "";
+      }
+      case "percent": return s.percent > 0 ? `_${fmtNum(s.percent)}pct` : "";
+      case "none": return s.format === "keep" ? "_clean" : "";
+      default: return "";
+    }
+  }
+
+  function sanitizeSuffix(str) {
+    return String(str ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").slice(0, 64);
+  }
+
+  function sanitizeSubfolder(str) {
+    return String(str ?? "")
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "")
+      .replace(/^[\s.]+|[\s.]+$/g, "")
+      .slice(0, 80);
+  }
+
+  function readNum(input) {
+    const v = parseFloat(input.value);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  function decodeBase64(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function extOf(name) {
+    const m = /\.([^.]+)$/.exec(name);
+    return m ? m[1].toLowerCase() : "";
+  }
+
+  function isSupportedFile(name) {
+    return SUPPORTED_EXT.has(extOf(name));
+  }
+
+  function baseName(name) {
+    return name.replace(/\.[^.]+$/, "");
+  }
+
+  function guessFormat(name) {
+    const e = extOf(name);
+    if (e === "jpg" || e === "jpeg") return "jpeg";
+    if (e === "tif" || e === "tiff") return "tiff";
+    return e;
+  }
+
+  function resolveOutFormat(inFmt, fmtSetting) {
+    if (fmtSetting !== "keep") return fmtSetting;
+    if (inFmt === "jpeg" || inFmt === "png" || inFmt === "webp") return inFmt;
+    return "png";
+  }
+
+  function formatExt(fmt) {
+    return fmt === "jpeg" ? "jpg" : fmt;
+  }
+
+  function fmtLabel(fmt) {
+    return FORMAT_LABEL[fmt] || String(fmt || "?").toUpperCase();
+  }
+
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || "");
+    if (!m) return [255, 255, 255];
+    return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+  }
+
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${Math.round(n)} B`;
+    const units = ["KB", "MB", "GB"];
+    let v = n, i = -1;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    const digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
+    return `${v.toFixed(digits)} ${units[i]}`;
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function friendlyError(err) {
+    if (!err) return t("未知错误");
+    const name = err.name || "";
+    const raw = String(err.message || err);
+    switch (name) {
+      case "NotAllowedError": return t("没有写入权限（请在浏览器提示中允许编辑文件）");
+      case "NoModificationAllowedError": return t("文件被占用或只读，无法写入");
+      case "QuotaExceededError": return t("磁盘空间不足或配额受限");
+      case "NotFoundError": return t("文件或文件夹不存在，可能已被移动或删除");
+      case "SecurityError": return t("浏览器阻止了访问（请用 Chrome / Edge 打开本地页面或 localhost）");
+      case "InvalidModificationError": return t("无法修改该文件");
+      case "AbortError": return t("操作被中断");
+      default: break;
+    }
+    if (/memory|unreachable|out of bounds|RuntimeError|too large|decode failed|demasiado|decodificaci/i.test(raw)) {
+      return t("图片过大或解码失败，已跳过");
+    }
+    if (raw.startsWith("原生引擎不支持输出格式 ")) {
+      return t("原生引擎不支持输出格式 {fmt}", { fmt: raw.slice("原生引擎不支持输出格式 ".length) });
+    }
+    if (raw.startsWith("原生编码器返回了 ")) {
+      return t("原生编码器返回了 {type}", { type: raw.slice("原生编码器返回了 ".length) });
+    }
+    return raw ? t(raw) : t("未知错误");
+  }
+
+  function isBusy() {
+    return state.status === "scanning" || state.status === "processing" || state.status === "starting";
+  }
+
+  function isMobileViewport() {
+    try { return window.matchMedia("(max-width: 760px)").matches; } catch (_) { return window.innerWidth <= 760; }
+  }
+
+  function isMobileLike() {
+    if (!supportsFSA) return true;
+    if (isMobileViewport()) return true;
+    if (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "")) return true;
+    try {
+      if ((navigator.maxTouchPoints || 0) > 1 && window.matchMedia("(pointer: coarse)").matches) return true;
+    } catch (_) { /* ignore */ }
+    return false;
+  }
+
+  function desiredPoolSize() {
+    const hc = Math.max(1, Number(navigator.hardwareConcurrency) || 4);
+    if (state.importMode || isMobileViewport()) return Math.min(2, Math.max(1, hc - 1));
+    return Math.min(4, Math.max(2, hc - 1));
+  }
+
+  function thumbPoolSize() {
+    const hc = Math.max(1, Number(navigator.hardwareConcurrency) || 4);
+    if (isMobileViewport()) return 1;
+    if (state.importMode) return Math.min(2, Math.max(1, hc - 1));
+    return Math.min(3, Math.max(2, hc - 1));
+  }
+
+  function thumbMaxSide() {
+    const dpr = Number(window.devicePixelRatio) || 1;
+    return dpr >= 1.5 ? 360 : 240;
+  }
+
+  // ---------------------------------------------------------- IndexedDB
+  let dbPromise = null;
+  function openDb() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve) => {
+      if (typeof indexedDB === "undefined") { resolve(null); return; }
+      let req;
+      try { req = indexedDB.open(DB_NAME, DB_VERSION); } catch (_) { resolve(null); return; }
+      req.onupgradeneeded = (event) => {
+        try {
+          const db = req.result;
+          for (const name of ["handles", "thumbs", "exif", "kv", "meta", "cacheIndex"]) {
+            if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+          }
+          // v2 thumbnails had no lightweight index; drop them once so they
+          // cannot linger as unreferenced blobs.
+          if ((event.oldVersion || 0) < 3 && db.objectStoreNames.contains("thumbs")) {
+            try { req.transaction.objectStore("thumbs").clear(); } catch (_) { /* ignore */ }
+          }
+        } catch (_) { /* ignore */ }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { try { db.close(); } catch (_) { /* ignore */ } };
+        resolve(db);
+      };
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    });
+    return dbPromise;
+  }
+
+  function idbGet(store, key) {
+    return openDb().then((db) => {
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const req = db.transaction(store, "readonly").objectStore(store).get(key);
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+    }).catch(() => null);
+  }
+
+  function idbGetAll(store) {
+    return openDb().then((db) => {
+      if (!db) return [];
+      return new Promise((resolve) => {
+        try {
+          const req = db.transaction(store, "readonly").objectStore(store).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch (_) { resolve([]); }
+      });
+    }).catch(() => []);
+  }
+
+  // Keys only, via a key cursor — never materialises thumbnail blobs.
+  function idbKeys(store) {
+    return openDb().then((db) => {
+      if (!db) return [];
+      return new Promise((resolve) => {
+        const keys = [];
+        try {
+          const req = db.transaction(store, "readonly").objectStore(store).openKeyCursor();
+          req.onsuccess = () => {
+            const cur = req.result;
+            if (!cur) { resolve(keys); return; }
+            keys.push(cur.key);
+            cur.continue();
+          };
+          req.onerror = () => resolve(keys);
+        } catch (_) { resolve(keys); }
+      });
+    }).catch(() => []);
+  }
+
+  // Batch read: one readonly transaction for many keys -> Map(key -> value).
+  function idbGetMany(store, keys) {
+    return openDb().then((db) => {
+      const out = new Map();
+      if (!db || !keys.length) return out;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, "readonly");
+          const os = tx.objectStore(store);
+          let pending = keys.length;
+          const done = () => { if (--pending === 0) resolve(out); };
+          for (const key of keys) {
+            const req = os.get(key);
+            req.onsuccess = () => { if (req.result !== undefined && req.result !== null) out.set(key, req.result); done(); };
+            req.onerror = () => done();
+          }
+        } catch (_) { resolve(out); }
+      });
+    }).catch(() => new Map());
+  }
+
+  // Batch write: one readwrite transaction for many [key, value] pairs.
+  function idbPutMany(store, entries) {
+    return openDb().then((db) => {
+      if (!db || !entries.length) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, "readwrite");
+          const os = tx.objectStore(store);
+          for (const [key, value] of entries) os.put(value, key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+    }).catch(() => false);
+  }
+
+  // Thumbnail + its lightweight index record in a single transaction.
+  function idbPutThumb(entry) {
+    return openDb().then((db) => {
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(["thumbs", "cacheIndex"], "readwrite");
+          tx.objectStore("thumbs").put(entry, entry.key);
+          tx.objectStore("cacheIndex").put({ key: entry.key, bytes: entry.bytes, lastUsed: entry.lastUsed }, entry.key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+    }).catch(() => false);
+  }
+
+  function idbPut(store, value, key) {
+    return openDb().then((db) => {
+      if (!db) return false;
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+        try {
+          const tx = db.transaction(store, "readwrite");
+          if (key !== undefined) tx.objectStore(store).put(value, key);
+          else tx.objectStore(store).put(value);
+          tx.oncomplete = () => finish(true);
+          tx.onerror = () => finish(false);
+          tx.onabort = () => finish(false);
+        } catch (_) { finish(false); }
+      });
+    }).catch(() => false);
+  }
+
+  function idbDelete(store, key) {
+    return openDb().then((db) => {
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).delete(key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+    }).catch(() => false);
+  }
+
+  function idbClear(store) {
+    return openDb().then((db) => {
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).clear();
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+    }).catch(() => false);
+  }
+
+  // ------------------------------------------------------- worker pools
+  const workerClient = (() => {
+    let bootstrapped = false;
+    let seq = 0;
+    let queue = [];
+    let slots = [];
+    let everReady = false;
+    let fatal = null;
+    let readyResolved = false;
+    let resolveReady, rejectReady;
+    const ready = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
+    ready.catch(() => { /* handled by callers */ });
+
+    // Decode the inlined base64 WASM once and compile it once; every worker
+    // instantiates the same shared WebAssembly.Module instead of each one
+    // re-decoding + recompiling on the main thread.
+    let wasmModule = null;
+    let wasmModulePromise = null;
+    function loadWasmModule() {
+      if (wasmModule) return Promise.resolve(wasmModule);
+      if (!wasmModulePromise) {
+        wasmModulePromise = Promise.resolve().then(() => {
+          const bytes = decodeBase64(ui.wasmB64.textContent.trim());
+          return WebAssembly.compile(bytes);
+        }).then((mod) => {
+          wasmModule = mod;
+          return mod;
+        }).catch((err) => {
+          wasmModulePromise = null;
+          throw err;
+        });
+      }
+      return wasmModulePromise;
+    }
+
+    function failAll(err) {
+      if (!fatal) fatal = err;
+      if (!readyResolved) {
+        readyResolved = true;
+        try { rejectReady(err); } catch (_) { /* ignore */ }
+      }
+      const pending = queue.splice(0);
+      for (const job of pending) { try { job.reject(err); } catch (_) { /* ignore */ } }
+      for (const s of slots) {
+        if (s.current) {
+          const job = s.current.job;
+          s.current = null;
+          try { job.reject(err); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+
+    function emitReady() {
+      everReady = true;
+      if (!readyResolved) {
+        readyResolved = true;
+        resolveReady();
+      }
+    }
+
+    function pump() {
+      if (fatal) return;
+      while (queue.length) {
+        const slot = slots.find((s) => s.status === "idle");
+        if (!slot) break;
+        const job = queue.shift();
+        const id = job.id;
+        slot.status = "busy";
+        slot.current = { id, job };
+        try {
+          slot.worker.postMessage({ id, type: job.type, ...job.payload }, job.transfer || []);
+        } catch (err) {
+          slot.current = null;
+          slot.status = "idle";
+          try { job.reject(err); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+
+    function handleDeath(slot, err) {
+      if (slot.dead) return;
+      slot.dead = true;
+      slot.status = "dead";
+      try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+      slots = slots.filter((s) => s !== slot);
+      if (slot.current) {
+        const job = slot.current.job;
+        slot.current = null;
+        try { job.reject(err); } catch (_) { /* ignore */ }
+      }
+      if (everReady && slot.canRespawn && !fatal) {
+        spawn(true, false);
+      } else if (slots.length === 0) {
+        failAll(err);
+        return;
+      }
+      pump();
+    }
+
+    function spawn(canRespawn, first) {
+      if (fatal) return false;
+      let worker, url;
+      try {
+        url = URL.createObjectURL(new Blob([ui.workerSrc.textContent], { type: "text/javascript" }));
+        worker = new Worker(url);
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        if (first) failAll(err); else handleDeath({ dead: false, status: "init", worker: null, current: null, canRespawn: false }, err);
+        return false;
+      }
+      const slot = { worker, status: "init", current: null, dead: false, canRespawn };
+      slots.push(slot);
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready") {
+          slot.status = "idle";
+          emitReady();
+          pump();
+          return;
+        }
+        if (msg.type === "init-error") {
+          handleDeath(slot, new Error(msg.error || t("处理核心初始化失败")));
+          return;
+        }
+        if (slot.current && msg.id === slot.current.id) {
+          const job = slot.current.job;
+          slot.current = null;
+          slot.status = "idle";
+          try { job.resolve(msg); } catch (_) { /* ignore */ }
+          pump();
+        }
+      };
+      worker.onerror = (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        const err = new Error((event && event.message) || t("处理核心异常退出"));
+        handleDeath(slot, err);
+      };
+      loadWasmModule().then((mod) => {
+        if (slot.dead) return;
+        worker.postMessage({ type: "init", module: mod });
+      }).catch((err) => {
+        handleDeath(slot, err);
+      });
+      return true;
+    }
+
+    // Spawn workers lazily: init only asks for 1, requests grow the pool up to
+    // desiredPoolSize() (max 4).
+    function ensure(desiredSize) {
+      if (fatal) return;
+      const target = Math.max(1, Math.min(4, Math.round(desiredSize || 2)));
+      let guard = 0;
+      while (slots.length < target && guard++ < 8) {
+        const first = !bootstrapped;
+        bootstrapped = true;
+        if (!spawn(true, first)) break;
+        if (fatal) break;
+      }
+    }
+
+    function request(type, payload, transfer) {
+      ensure(desiredPoolSize());
+      if (fatal) return Promise.reject(fatal);
+      const job = { id: ++seq, type, payload, transfer, resolve: null, reject: null };
+      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      queue.push(job);
+      pump();
+      return p;
+    }
+
+    return {
+      request,
+      ready() { ensure(1); return ready; },
+      size() { return slots.filter((s) => !s.dead).length; },
+      queueLength() { return queue.length; },
+      pending() { return slots.filter((s) => s.status === "busy").length; },
+    };
+  })();
+
+  const thumbPool = (() => {
+    let bootstrapped = false;
+    let seq = 0;
+    let queue = [];
+    let slots = [];
+    let fatal = null;
+
+    function failAll(err) {
+      if (!fatal) fatal = err;
+      const pending = queue.splice(0);
+      for (const job of pending) { try { job.reject(err); } catch (_) { /* ignore */ } }
+      for (const s of slots) {
+        if (s.busy) { const job = s.busy; s.busy = null; try { job.reject(err); } catch (_) { /* ignore */ } }
+      }
+    }
+
+    function pump() {
+      if (fatal) return;
+      while (queue.length) {
+        const slot = slots.find((s) => !s.busy);
+        if (!slot) break;
+        const job = queue.shift();
+        const id = job.id;
+        slot.busy = job;
+        try {
+          slot.worker.postMessage({
+            id, type: job.type, file: job.file,
+            targetW: job.targetW, targetH: job.targetH, quality: job.quality,
+            format: job.format, background: job.background,
+          });
+        } catch (err) {
+          slot.busy = null;
+          try { job.reject(err); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+
+    function spawn() {
+      if (fatal) return false;
+      let worker, url;
+      try {
+        url = URL.createObjectURL(new Blob([ui.thumbWorkerSrc.textContent], { type: "text/javascript" }));
+        worker = new Worker(url);
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        failAll(err);
+        return false;
+      }
+      const slot = { worker, busy: null, dead: false };
+      slots.push(slot);
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (!slot.busy || msg.id !== slot.busy.id) return;
+        const job = slot.busy;
+        slot.busy = null;
+        if (msg.ok && (msg.blob || msg.bitmap)) job.resolve(msg);
+        else job.reject(new Error(msg.error || t("图像生成失败")));
+        pump();
+      };
+      worker.onerror = (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        const err = new Error((event && event.message) || t("图像线程异常退出"));
+        slot.dead = true;
+        try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+        slots = slots.filter((s) => s !== slot);
+        if (slot.busy) {
+          const job = slot.busy;
+          slot.busy = null;
+          try { job.reject(err); } catch (_) { /* ignore */ }
+        }
+        if (slots.length === 0) failAll(err);
+        else { spawn(); pump(); }
+      };
+      return true;
+    }
+
+    function ensure(desiredSize) {
+      if (fatal) return;
+      const target = Math.max(1, Math.min(4, Math.round(desiredSize || 2)));
+      let guard = 0;
+      while (slots.length < target && guard++ < 8) {
+        bootstrapped = true;
+        if (!spawn()) break;
+        if (fatal) break;
+      }
+    }
+
+    function request(file, targetW, targetH, quality) {
+      ensure(thumbPoolSize());
+      if (fatal) return Promise.reject(fatal);
+      const job = { id: ++seq, type: "thumb", file, targetW, targetH, quality, resolve: null, reject: null };
+      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      queue.push(job);
+      pump();
+      return p;
+    }
+
+    // Lightbox decodes jump the queue ahead of thumbnails; the resulting
+    // ImageBitmap is transferred (not copied) to the page for GPU upload.
+    function requestDecode(file, targetW, targetH) {
+      ensure(thumbPoolSize());
+      if (fatal) return Promise.reject(fatal);
+      const job = { id: ++seq, type: "decode", file, targetW: targetW || 0, targetH: targetH || 0, resolve: null, reject: null };
+      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      queue.unshift(job);
+      pump();
+      return p;
+    }
+
+    // Inspector previews jump the queue ahead of thumbnails.
+    function requestPreview(file, targetW, targetH, format, background) {
+      ensure(thumbPoolSize());
+      if (fatal) return Promise.reject(fatal);
+      const job = { id: ++seq, type: "preview", file, targetW, targetH, quality: PREVIEW_QUALITY, format, background, resolve: null, reject: null };
+      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      queue.unshift(job);
+      pump();
+      return p;
+    }
+
+    return { request, requestPreview, requestDecode, size() { return slots.length; }, pending() { return slots.filter((s) => s.busy).length; } };
+  })();
+
+  // -------------------------------------------------- worker payload helpers
+  function buildWorkerOptions(s) {
+    const opts = {
+      mode: s.mode,
+      value: 0,
+      format: s.format,
+      quality: s.quality,
+      background: hexToRgb(s.background),
+      noUpscale: s.noUpscale,
+      pngCompression: s.pngCompression || "default",
+    };
+    if (s.mode === "short_edge") opts.value = s.shortEdge;
+    else if (s.mode === "long_edge") opts.value = s.longEdge;
+    else if (s.mode === "percent") opts.value = s.percent;
+    else if (s.mode === "fit") {
+      if (s.fitW >= 1) opts.width = Math.round(s.fitW);
+      if (s.fitH >= 1) opts.height = Math.round(s.fitH);
+    }
+    return opts;
+  }
+
+  function canUseNative(item, outFmt, runSettings) {
+    if (runSettings.engine === "wasm") return false;
+    const inFmt = item.meta && item.meta.format;
+    if (!NATIVE_IN.has(inFmt) || !NATIVE_OUT.has(outFmt)) return false;
+    // Explicit PNG compression levels only exist in the WASM encoder, so route
+    // those jobs there instead of silently ignoring the setting.
+    if (outFmt === "png" && (runSettings.pngCompression === "fast" || runSettings.pngCompression === "best")) return false;
+    return typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined";
+  }
+
+  // ------------------------------------------------------- settings & presets
+  function loadSettings() {
+    let saved = null;
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) saved = JSON.parse(raw);
+    } catch (_) { /* ignore */ }
+    const s = { ...DEFAULTS };
+    if (saved && typeof saved === "object") {
+      for (const k of Object.keys(DEFAULTS)) {
+        if (!(k in saved)) continue;
+        const def = DEFAULTS[k];
+        if (typeof def === "boolean" && typeof saved[k] === "boolean") s[k] = saved[k];
+        else if (typeof def === "number" && typeof saved[k] === "number" && Number.isFinite(saved[k])) s[k] = saved[k];
+        else if (typeof def === "string" && typeof saved[k] === "string") s[k] = saved[k];
+      }
+      if (typeof saved.activePreset !== "string") s.activePreset = "";
+    }
+    if (!["short_edge", "long_edge", "fit", "percent", "none"].includes(s.mode)) s.mode = DEFAULTS.mode;
+    if (!["keep", "jpeg", "png", "webp"].includes(s.format)) s.format = DEFAULTS.format;
+    if (!["same", "subfolder"].includes(s.outputMode)) s.outputMode = DEFAULTS.outputMode;
+    if (!["grid", "list"].includes(s.view)) s.view = DEFAULTS.view;
+    if (!["auto", "wasm"].includes(s.engine)) s.engine = DEFAULTS.engine;
+    if (!["default", "fast", "best"].includes(s.pngCompression)) s.pngCompression = DEFAULTS.pngCompression;
+    if (!/^#[0-9a-fA-F]{6}$/.test(s.background)) s.background = DEFAULTS.background;
+    s.quality = Math.min(100, Math.max(1, Math.round(s.quality)));
+    if (!s.suffixEdited) s.suffix = buildAutoSuffix(s);
+    return s;
+  }
+
+  function saveSettings() {
+    lastSavedAt = new Date();
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) { /* ignore */ }
+    updateSaveIndicator();
+  }
+
+  function loadPresets() {
+    try {
+      const raw = localStorage.getItem(PRESETS_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      for (const item of arr) {
+        if (!item || typeof item !== "object") continue;
+        if (typeof item.id !== "string" || !item.id.startsWith("custom:")) continue;
+        if (typeof item.name !== "string" || !item.name.trim()) continue;
+        out.push({ id: item.id, name: item.name.trim().slice(0, 24), builtin: false, recipe: item.recipe || {} });
+      }
+      return out.slice(0, 40);
+    } catch (_) { return []; }
+  }
+
+  function savePresets() {
+    try { localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets)); } catch (_) { /* ignore */ }
+  }
+
+  function allPresets() {
+    return [...BUILTIN_PRESETS, ...customPresets];
+  }
+
+  function findPreset(id) {
+    if (!id) return null;
+    return allPresets().find((p) => p.id === id) || null;
+  }
+
+  function normalizeRecipe(raw) {
+    const r = { ...DEFAULTS };
+    if (raw && typeof raw === "object") {
+      for (const k of RECIPE_KEYS) {
+        if (!(k in raw)) continue;
+        const def = DEFAULTS[k];
+        if (typeof def === "boolean" && typeof raw[k] === "boolean") r[k] = raw[k];
+        else if (typeof def === "number" && typeof raw[k] === "number" && Number.isFinite(raw[k])) r[k] = raw[k];
+        else if (typeof def === "string" && typeof raw[k] === "string") r[k] = raw[k];
+      }
+    }
+    if (!["short_edge", "long_edge", "fit", "percent", "none"].includes(r.mode)) r.mode = DEFAULTS.mode;
+    if (!["keep", "jpeg", "png", "webp"].includes(r.format)) r.format = DEFAULTS.format;
+    if (!["same", "subfolder"].includes(r.outputMode)) r.outputMode = DEFAULTS.outputMode;
+    if (!["auto", "wasm"].includes(r.engine)) r.engine = DEFAULTS.engine;
+    if (!["default", "fast", "best"].includes(r.pngCompression)) r.pngCompression = DEFAULTS.pngCompression;
+    if (!/^#[0-9a-fA-F]{6}$/.test(r.background)) r.background = DEFAULTS.background;
+    r.quality = Math.min(100, Math.max(1, Math.round(r.quality)));
+    if (!r.suffixEdited) r.suffix = buildAutoSuffix(r);
+    return r;
+  }
+
+  function snapshotRecipe(s) {
+    const r = {};
+    for (const k of RECIPE_KEYS) r[k] = s[k];
+    if (!r.suffixEdited) r.suffix = buildAutoSuffix(r);
+    return r;
+  }
+
+  function recipeEqual(a, b) {
+    for (const k of RECIPE_KEYS) {
+      if (k === "suffix" && !a.suffixEdited && !b.suffixEdited) continue;
+      if (a[k] !== b[k]) return false;
+    }
+    return true;
+  }
+
+  function resolveActivePresetOnLoad() {
+    if (settings.activePreset && findPreset(settings.activePreset)) return;
+    const mine = snapshotRecipe(settings);
+    const match = allPresets().find((p) => recipeEqual(mine, normalizeRecipe(p.recipe)));
+    settings.activePreset = match ? match.id : "";
+  }
+
+  function updateSaveIndicator() {
+    if (!ui.saveIndicator || !ui.saveIndicatorText) return;
+    const preset = findPreset(settings.activePreset);
+    let dirty = false;
+    if (preset) dirty = !recipeEqual(snapshotRecipe(settings), normalizeRecipe(preset.recipe));
+    const clock = lastSavedAt
+      ? lastSavedAt.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      : "";
+    ui.saveIndicator.classList.toggle("is-dirty", dirty);
+    ui.saveIndicator.classList.toggle("is-saved", !dirty);
+    if (dirty) ui.saveIndicatorText.textContent = t("已自动保存 · 配方已修改{clock}", { clock: clock || "" });
+    else ui.saveIndicatorText.textContent = t("设置已自动保存{clock}", { clock: clock ? ` · ${clock}` : "" });
+  }
+
+  function renderPresetSelect() {
+    if (!ui.presetSelect) return;
+    const activeId = settings.activePreset;
+    const active = findPreset(activeId);
+    const cur = active ? activeId : "";
+    const sig = `${active ? "a" : "u"}|`
+      + BUILTIN_PRESETS.map((p) => p.id + ":" + p.name).join(",")
+      + "||" + customPresets.map((p) => p.id + ":" + p.name).join(",");
+    if (sig !== presetOptionsSig) {
+      presetOptionsSig = sig;
+      let html = "";
+      if (!active) html += `<option value="">${t("自定义设置（未保存）")}</option>`;
+      html += `<optgroup label="${t("内置配方")}">`;
+      for (const p of BUILTIN_PRESETS) html += `<option value="${esc(p.id)}">${esc(p.name)}</option>`;
+      html += `</optgroup>`;
+      if (customPresets.length) {
+        html += `<optgroup label="${t("我的配方")}">`;
+        for (const p of customPresets) html += `<option value="${esc(p.id)}">${esc(p.name)}</option>`;
+        html += `</optgroup>`;
+      }
+      ui.presetSelect.innerHTML = html;
+    }
+    ui.presetSelect.value = cur;
+    const busy = isBusy();
+    ui.presetSelect.disabled = busy;
+    ui.presetSaveBtn.disabled = busy;
+    ui.presetDeleteBtn.disabled = busy || !active || !!active.builtin;
+    ui.presetSaveBtn.classList.toggle("is-dirty", !!(active && !recipeEqual(snapshotRecipe(settings), normalizeRecipe(active.recipe))));
+  }
+
+  function applyPreset(id) {
+    if (isBusy()) return;
+    const preset = findPreset(id);
+    if (!preset) { renderPresetSelect(); return; }
+    const recipe = normalizeRecipe(preset.recipe);
+    const view = settings.view;
+    settings = { ...settings, ...recipe, view, activePreset: preset.id };
+    if (!settings.suffixEdited) settings.suffix = buildAutoSuffix(settings);
+    commitSettings({ rows: true });
+    toast(t("已应用配方：{name}", { name: preset.name }), "info", 1900);
+  }
+
+  function openPresetForm() {
+    if (isBusy() || ui.presetForm.hidden === false) return;
+    ui.presetForm.hidden = false;
+    ui.presetName.value = "";
+    ui.presetName.placeholder = t("配方名称（最多 24 字）");
+    try { ui.presetName.focus(); } catch (_) { /* ignore */ }
+  }
+
+  function closePresetForm() {
+    ui.presetForm.hidden = true;
+    ui.presetName.value = "";
+  }
+
+  function submitPresetForm(e) {
+    if (e) e.preventDefault();
+    if (isBusy()) return;
+    const name = ui.presetName.value.trim().slice(0, 24);
+    if (!name) {
+      toast(t("请给配方起一个名字"), "error", 2600);
+      try { ui.presetName.focus(); } catch (_) { /* ignore */ }
+      return;
+    }
+    const recipe = snapshotRecipe(settings);
+    let preset = customPresets.find((p) => p.name === name);
+    const existed = !!preset;
+    if (!existed && customPresets.length >= 40) {
+      toast(t("自定义配方已达上限（40 个），请先删除不用的配方"), "error", 3200);
+      return;
+    }
+    if (preset) {
+      preset.recipe = recipe;
+    } else {
+      preset = { id: `custom:${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`, name, builtin: false, recipe };
+      customPresets.push(preset);
+    }
+    savePresets();
+    settings.activePreset = preset.id;
+    saveSettings();
+    closePresetForm();
+    renderSettings();
+    toast(existed ? t("已更新配方：{name}", { name }) : t("已保存配方：{name}", { name }), "success", 2600);
+  }
+
+  function deleteActivePreset() {
+    if (isBusy()) return;
+    const preset = findPreset(settings.activePreset);
+    if (!preset || preset.builtin) return;
+    customPresets = customPresets.filter((p) => p.id !== preset.id);
+    savePresets();
+    settings.activePreset = "";
+    saveSettings();
+    closePresetForm();
+    renderSettings();
+    toast(t("已删除配方：{name}", { name: preset.name }), "info", 2400);
+  }
+
+  function resetSettingsToDefault() {
+    if (isBusy()) return;
+    settings = { ...DEFAULTS };
+    settings.suffix = buildAutoSuffix(settings);
+    commitSettings({ rows: true });
+    toast(t("已恢复默认设置"), "info", 2200);
+  }
+
+  // ------------------------------------------------------- recent folders
+  async function loadRecentDirs() {
+    const saved = await idbGetAll("handles");
+    const byId = new Map();
+    for (const e of saved) {
+      if (e && typeof e.id === "string" && e.name && e.handle) byId.set(e.id, { id: e.id, name: e.name, handle: e.handle, lastUsed: Number(e.lastUsed) || 0 });
+    }
+    for (const e of recentDirs) {
+      if (!byId.has(e.id)) byId.set(e.id, e);
+    }
+    recentDirs = [...byId.values()].sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0)).slice(0, 5);
+    renderEmptyModeUI();
+  }
+
+  async function addRecentDir(handle) {
+    if (!handle) return;
+    const name = handle.name || t("未命名文件夹");
+    let id = null;
+    for (const e of recentDirs) {
+      if (!e || e.name !== name || !e.handle) continue;
+      let same = false;
+      try {
+        if (typeof handle.isSameEntry === "function" && typeof e.handle.isSameEntry === "function") {
+          same = await handle.isSameEntry(e.handle);
+        } else {
+          same = e.handle === handle;
+        }
+      } catch (_) {
+        same = false;
+      }
+      if (same) { id = e.id; break; }
+    }
+    if (!id) id = `dir:${name}:${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`;
+    recentDirs = recentDirs.filter((e) => e.id !== id);
+    const entry = { id, name, handle, lastUsed: Date.now() };
+    recentDirs.unshift(entry);
+    if (recentDirs.length > 5) recentDirs.length = 5;
+    // Mock handles (tests) are not structured-cloneable; real handles persist fine.
+    idbPut("handles", entry, id).catch(() => {});
+    renderEmptyModeUI();
+  }
+
+  function renderRecentUI() {
+    const has = recentDirs.length > 0;
+    ui.resumeBtn.hidden = !has;
+    if (has) ui.resumeName.textContent = recentDirs[0].name;
+    ui.resumeBtn.disabled = isBusy() || !supportsFSA;
+    const older = recentDirs.slice(1, 5);
+    if (!older.length) {
+      ui.recentList.hidden = true;
+      ui.recentList.innerHTML = "";
+    } else {
+      ui.recentList.hidden = false;
+      ui.recentList.innerHTML = older.map((e) =>
+        `<button type="button" class="recent-item" data-recent-id="${esc(e.id)}" title="${t("继续上次文件夹")}">${t("最近：")}<b>${esc(e.name)}</b></button>`
+      ).join("");
+    }
+  }
+
+  function renderEmptyModeUI() {
+    const importMode = state.importMode || !supportsFSA;
+    ui.emptyTitle.innerHTML = importMode ? t("挑选图片，<br>处理后带走。") : t("先把一个文件夹<br>放到台面上。");
+    ui.emptyIntro.textContent = importMode
+      ? t("从相册或文件选择图片，全选、设定规则，处理完成后导出 ZIP 或直接分享。原始文件不会被改动。")
+      : t("选择图片所在的目录。我们只读取其中的图片，处理结果写回同目录或子文件夹——全程在本机浏览器内完成。");
+    ui.emptyNotes.innerHTML = importMode
+      ? t("<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机内存中处理，不会上传</li><li>可导出 ZIP，或通过系统分享面板发送</li>")
+      : t("<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机内存中处理，不会上传</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>");
+    ui.dirModeActions.hidden = importMode;
+    ui.importModeActions.hidden = !importMode;
+    ui.dirModeBtn.hidden = !supportsFSA;
+    ui.importModeBtn.hidden = importMode || !supportsFSA;
+    ui.emptyNotes.hidden = importMode;
+    if (!supportsFSA) {
+      ui.compatWarning.hidden = false;
+      if (ui.compatTitle) ui.compatTitle.textContent = t("当前浏览器不支持目录写入。");
+      ui.compatText.textContent = t("已切换为“导入 → 处理 → 导出”模式：从相册或文件选择图片，导出为 ZIP 下载或分享，不写回原目录。");
+    } else if (importMode) {
+      ui.compatWarning.hidden = false;
+      if (ui.compatTitle) ui.compatTitle.textContent = t("当前为导入模式。");
+      ui.compatText.textContent = t("从相册或文件选择图片，导出为 ZIP 下载或分享，不写回原目录。");
+    } else {
+      ui.compatWarning.hidden = true;
+    }
+    const busy = isBusy();
+    ui.pickBtn.disabled = busy || !supportsFSA || wasmFailed;
+    ui.importPickBtn.disabled = busy || wasmFailed;
+    ui.importModeBtn.disabled = busy;
+    ui.dirModeBtn.disabled = busy;
+    renderRecentUI();
+    syncMobileBar();
+  }
+
+  function setImportMode(on) {
+    if (isBusy()) return;
+    const next = supportsFSA ? !!on : true;
+    if (state.importMode === next) return;
+    state.importMode = next;
+    renderEmptyModeUI();
+    renderSettings();
+    refreshStats();
+  }
+
+  // ------------------------------------------------------------- toasts
+  function toast(message, type = "info", duration = 3400) {
+    while (ui.toasts.children.length >= 4) ui.toasts.firstElementChild.remove();
+    const node = document.createElement("div");
+    node.className = `toast toast-${type}`;
+    const dot = document.createElement("span");
+    dot.className = "toast-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const text = document.createElement("span");
+    text.textContent = message;
+    node.append(dot, text);
+    ui.toasts.appendChild(node);
+    requestAnimationFrame(() => node.classList.add("show"));
+    let timer = setTimeout(remove, duration);
+    function remove() {
+      clearTimeout(timer);
+      node.classList.remove("show");
+      setTimeout(() => node.remove(), 300);
+    }
+    node.addEventListener("click", remove);
+  }
+
+  // ----------------------------------------------------- dimensions/format
+  function computeDims(w, h, s) {
+    let nw = w, nh = h;
+    const noUp = s.noUpscale;
+    if (s.mode === "short_edge" || s.mode === "long_edge") {
+      const edge = s.mode === "short_edge" ? Math.min(w, h) : Math.max(w, h);
+      const target = s.mode === "short_edge" ? s.shortEdge : s.longEdge;
+      if (target > 0 && (target < edge || !noUp)) {
+        const k = target / edge;
+        nw = w * k; nh = h * k;
+      }
+    } else if (s.mode === "fit") {
+      const bw = s.fitW >= 1 ? s.fitW : 0;
+      const bh = s.fitH >= 1 ? s.fitH : 0;
+      const sx = bw > 0 ? bw / w : Infinity;
+      const sy = bh > 0 ? bh / h : Infinity;
+      const k = Math.min(sx, sy);
+      if (Number.isFinite(k) && k > 0 && (k < 1 || !noUp)) { nw = w * k; nh = h * k; }
+    } else if (s.mode === "percent") {
+      const k = s.percent / 100;
+      if (k > 0 && (k < 1 || !noUp)) { nw = w * k; nh = h * k; }
+    }
+    return {
+      w: Math.max(1, Math.max(1, Math.round(nw)) || 1),
+      h: Math.max(1, Math.max(1, Math.round(nh)) || 1),
+    };
+  }
+
+  function validateSettings() {
+    const s = settings;
+    if (s.mode === "short_edge") {
+      if (!(s.shortEdge >= 1)) return t("请输入大于 0 的短边像素");
+      if (s.shortEdge > 100000) return t("目标像素过大");
+    } else if (s.mode === "long_edge") {
+      if (!(s.longEdge >= 1)) return t("请输入大于 0 的长边像素");
+      if (s.longEdge > 100000) return t("目标像素过大");
+    } else if (s.mode === "fit") {
+      if (!(s.fitW >= 1) && !(s.fitH >= 1)) return t("限定框至少填写宽度或高度");
+      if (s.fitW > 100000 || s.fitH > 100000) return t("限定框数值过大");
+    } else if (s.mode === "percent") {
+      if (!(s.percent > 0)) return t("请输入大于 0 的缩放比例");
+      if (s.percent > 1000) return t("缩放比例不能超过 1000%");
+    }
+    if (s.outputMode === "subfolder" && !sanitizeSubfolder(s.subfolder)) {
+      return t("请输入有效的子文件夹名称");
+    }
+    return null;
+  }
+
+  // --------------------------------------------------- settings UI helpers
+  function syncEdgeChips() {
+    const mode = settings.mode === "long_edge" ? "long_edge" : "short_edge";
+    if (renderedChipMode !== mode) {
+      ui.edgeChips.innerHTML = EDGE_CHIPS[mode]
+        .map((v) => `<button type="button" data-val="${v}">${v}</button>`)
+        .join("");
+      renderedChipMode = mode;
+    }
+    const cur = mode === "long_edge" ? settings.longEdge : settings.shortEdge;
+    for (const b of ui.edgeChips.querySelectorAll("button")) {
+      b.classList.toggle("is-current", cur >= 1 && Math.round(cur) === Number(b.dataset.val));
+    }
+  }
+
+  function setValueIfIdle(input, value) {
+    if (document.activeElement === input) return;
+    input.value = value;
+  }
+
+  function heroTexts() {
+    const s = settings;
+    let line = "";
+    if (s.mode === "short_edge") line = s.shortEdge >= 1 ? t("短边 {n} px", { n: fmtNum(s.shortEdge) }) : t("短边 —");
+    else if (s.mode === "long_edge") line = s.longEdge >= 1 ? t("长边 {n} px", { n: fmtNum(s.longEdge) }) : t("长边 —");
+    else if (s.mode === "fit") {
+      const parts = [];
+      if (s.fitW >= 1) parts.push(fmtNum(s.fitW));
+      if (s.fitH >= 1) parts.push(fmtNum(s.fitH));
+      line = parts.length ? t("限定框 {n} px", { n: parts.join(" × ") }) : t("限定框 —");
+    } else if (s.mode === "percent") line = s.percent > 0 ? t("等比缩放 {n}%", { n: fmtNum(s.percent) }) : t("百分比 —");
+    else line = t("不缩放 · 仅清理");
+
+    const fmt = s.format === "keep" ? t("保持原格式") : s.format === "jpeg" ? "JPEG" : s.format === "png" ? t("PNG 无损") : "WebP";
+    const q = s.format === "png" ? "" : t("质量 {q} · ", { q: s.quality });
+    const suffix = sanitizeSuffix(s.suffix);
+    const out = s.outputMode === "subfolder"
+      ? t("子文件夹 {sub}/{suffix}", { sub: sanitizeSubfolder(s.subfolder) || "—", suffix })
+      : t("同目录 {suffix}", { suffix: suffix || t("（不加后缀）") });
+    const eng = s.engine === "wasm" ? "WASM" : t("自动引擎");
+    return { line, sub: `${fmt} · ${q}${out} · ${eng}` };
+  }
+
+  function recipeCompact(s) {
+    let r = "";
+    if (s.mode === "short_edge") r = t("短边 {n}px", { n: fmtNum(s.shortEdge) });
+    else if (s.mode === "long_edge") r = t("长边 {n}px", { n: fmtNum(s.longEdge) });
+    else if (s.mode === "fit") {
+      const w = s.fitW >= 1 ? fmtNum(s.fitW) : "*";
+      const h = s.fitH >= 1 ? fmtNum(s.fitH) : "*";
+      r = t("限定框 {w}×{h}", { w, h });
+    } else if (s.mode === "percent") r = t("缩放 {n}%", { n: fmtNum(s.percent) });
+    else r = t("不缩放");
+    const f = s.format === "keep" ? t("保持原格式") : fmtLabel(s.format);
+    const out = state.importMode ? t("ZIP 导出") : (s.outputMode === "subfolder" ? t("子文件夹") : t("同目录"));
+    return `${r} · ${f} · ${out}`;
+  }
+
+  function exportableDoneCount() {
+    return state.items.filter((i) => i.status === "done" && i.result && i.result.blob).length;
+  }
+
+  function syncMobileBar() {
+    if (!ui.mobileBar) return;
+    const mobile = isMobileViewport();
+    ui.mobileBar.hidden = !mobile;
+    if (!mobile) return;
+    const n = state.selCount || 0;
+    const done = exportableDoneCount();
+    ui.mobileStartBtn.disabled = ui.startBtn.disabled;
+    ui.mobileStartCount.textContent = String(n);
+    ui.mobileSettingsBtn.disabled = false;
+    ui.mobileInfoBtn.disabled = state.activeId == null;
+    const showExport = state.importMode && done > 0;
+    ui.mobileExportBtn.hidden = !showExport;
+    ui.mobileExportCount.textContent = String(done);
+  }
+
+  function updateActionUI() {
+    const n = state.selCount || 0;
+    const busy = isBusy();
+    const err = validateSettings();
+    ui.startCount.textContent = t("{n} 张", { n });
+    ui.startLabel.textContent = state.status === "processing"
+      ? (state.cancelRequested ? t("正在停止…") : t("正在处理…"))
+      : state.status === "starting" ? t("准备中…")
+      : state.status === "scanning" ? t("正在扫描…") : (state.importMode ? t("开始处理并准备导出") : t("开始处理"));
+
+    let summary = "", isErr = false;
+    if (wasmFailed) { summary = t("处理核心初始化失败"); isErr = true; }
+    else if (!state.importMode && !supportsFSA) { summary = t("浏览器不支持目录写入"); isErr = true; }
+    else if (state.importMode && !state.items.length) summary = t("选择图片导入后开始");
+    else if (!state.importMode && !state.dirHandle) summary = t("选择文件夹后开始");
+    else if (state.status === "scanning") summary = t("正在扫描并读取图片信息…");
+    else if (state.status === "starting") summary = state.importMode ? t("正在准备处理…") : t("正在请求写入权限…");
+    else if (state.status === "processing") summary = state.importMode ? t("正在处理并生成导出结果…") : t("正在写入输出文件…");
+    else if (err) { summary = err; isErr = true; }
+    else if (!n) summary = state.items.length ? t("请勾选至少一张可处理的图片") : (state.importMode ? t("请选择图片导入") : t("文件夹内没有支持的图片"));
+    else summary = t("已选 {n} 张 · {recipe}", { n, recipe: recipeCompact(settings) });
+
+    ui.actionSummary.textContent = summary;
+    ui.actionSummary.classList.toggle("is-error", isErr);
+    const noSource = state.importMode ? false : !state.dirHandle;
+    ui.startBtn.disabled = busy || wasmFailed || noSource || !n || !!err || state.status !== "ready";
+    ui.cancelBtn.hidden = state.status !== "processing";
+    ui.cancelBtn.disabled = state.cancelRequested;
+    ui.cancelBtnMain.hidden = state.status !== "processing";
+    ui.cancelBtnMain.disabled = state.cancelRequested;
+    syncMobileBar();
+  }
+
+  function renderSettings() {
+    const s = settings;
+    const busy = isBusy();
+
+    for (const b of ui.modeSeg.querySelectorAll("button")) {
+      const on = b.dataset.mode === s.mode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.disabled = busy;
+    }
+    for (const f of document.querySelectorAll(".mode-fields [data-mode]")) {
+      const modes = f.dataset.mode.split(/\s+/);
+      f.hidden = !modes.includes(s.mode);
+    }
+    ui.edgeLabel.textContent = s.mode === "long_edge" ? t("长边目标") : t("短边目标");
+    const edgeTarget = s.mode === "long_edge" ? s.longEdge : s.shortEdge;
+    setValueIfIdle(ui.edgeValue, edgeTarget >= 1 ? fmtNum(edgeTarget) : "");
+    ui.edgeValue.disabled = busy;
+    setValueIfIdle(ui.fitW, s.fitW >= 1 ? fmtNum(s.fitW) : "");
+    setValueIfIdle(ui.fitH, s.fitH >= 1 ? fmtNum(s.fitH) : "");
+    ui.fitW.disabled = busy;
+    ui.fitH.disabled = busy;
+    setValueIfIdle(ui.percentValue, s.percent > 0 ? fmtNum(s.percent) : "");
+    ui.percentValue.disabled = busy;
+    syncEdgeChips();
+    for (const b of ui.edgeChips.querySelectorAll("button")) b.disabled = busy;
+    for (const b of ui.percentChips.querySelectorAll("button")) {
+      b.classList.toggle("is-current", s.percent > 0 && Number(b.dataset.val) === s.percent);
+      b.disabled = busy;
+    }
+    ui.noUpscale.checked = s.noUpscale;
+    ui.noUpscale.disabled = busy;
+
+    const ex = computeDims(4000, 3000, s);
+    ui.dimExampleOut.textContent = `${ex.w} × ${ex.h}`;
+
+    for (const b of ui.formatSeg.querySelectorAll("button")) {
+      const on = b.dataset.format === s.format;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+      b.disabled = busy;
+    }
+    const pngMode = s.format === "png";
+    ui.qualityRow.classList.toggle("is-disabled", pngMode);
+    ui.qualityRange.value = String(s.quality);
+    ui.qualityRange.disabled = busy || pngMode;
+    ui.qualityOut.textContent = String(s.quality);
+    ui.qualityNote.textContent = pngMode
+      ? t("PNG 为无损格式，编码质量不生效。")
+      : s.format === "keep"
+        ? t("保持原格式：JPEG / WebP 使用此质量；PNG 无损。")
+        : t("{fmt} 使用此质量；PNG 始终无损。", { fmt: s.format === "jpeg" ? "JPEG" : "WebP" });
+    ui.pngRow.hidden = !(s.format === "keep" || s.format === "png");
+    ui.pngCompression.value = s.pngCompression;
+    ui.pngCompression.disabled = busy;
+
+    ui.bgRow.hidden = !(s.format === "keep" || s.format === "jpeg");
+    ui.bgColor.value = s.background;
+    ui.bgColor.disabled = busy;
+    ui.bgHex.textContent = s.background.toUpperCase();
+
+    for (const b of ui.engineSeg.querySelectorAll("button")) {
+      const on = b.dataset.engine === s.engine;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.disabled = busy;
+    }
+    if (s.engine === "wasm") {
+      ui.engineHint.textContent = t("WASM Lanczos3 · 精细缩放");
+      ui.engineNote.textContent = t("全部使用 Rust/WASM 精细缩放（Lanczos3），速度较慢但输出最稳定，不依赖浏览器原生编解码。");
+    } else {
+      ui.engineHint.textContent = t("原生优先 · 失败回退 WASM");
+      ui.engineNote.textContent = t("自动模式优先调用浏览器原生编解码（更快、更省内存），TIFF 或原生失败时自动回退到 WASM Lanczos3。");
+    }
+
+    for (const r of ui.outputSeg.querySelectorAll('input[name="outputMode"]')) {
+      r.checked = r.value === s.outputMode;
+      r.disabled = busy || state.importMode;
+    }
+    ui.outputSeg.classList.toggle("is-disabled", state.importMode);
+    ui.subfolderRow.hidden = s.outputMode !== "subfolder" || state.importMode;
+    setValueIfIdle(ui.subfolderName, s.subfolder);
+    ui.subfolderName.disabled = busy;
+    setValueIfIdle(ui.suffixInput, s.suffix);
+    ui.suffixInput.disabled = busy;
+    ui.suffixReset.disabled = busy;
+    ui.recursiveToggle.checked = s.recursive;
+    ui.recursiveToggle.disabled = busy || state.importMode;
+    ui.recursiveToggle.closest(".toggle").classList.toggle("is-disabled", state.importMode);
+
+    const hero = heroTexts();
+    ui.heroRecipe.textContent = hero.line;
+    ui.heroRecipeSub.textContent = hero.sub;
+    let ratio = 0.75;
+    if (s.mode === "short_edge") ratio = s.shortEdge > 0 ? s.shortEdge / 2500 : 0.1;
+    else if (s.mode === "long_edge") ratio = s.longEdge > 0 ? s.longEdge / 4000 : 0.1;
+    else if (s.mode === "fit") ratio = Math.max(s.fitW, s.fitH) > 0 ? Math.max(s.fitW, s.fitH) / 5000 : 0.1;
+    else if (s.mode === "percent") ratio = s.percent > 0 ? s.percent / 100 : 0.1;
+    else ratio = 1;
+    ratio = Math.max(0.06, Math.min(0.94, ratio));
+    if (ui.rulerMark) ui.rulerMark.style.right = `${((1 - ratio) * 100).toFixed(1)}%`;
+
+    ui.resetBtn.disabled = busy;
+    ui.rescanBtn.disabled = busy || (!state.dirHandle && !state.importMode);
+    ui.changeFolderBtn.disabled = busy || (!state.dirHandle && !state.importMode);
+    if (state.importMode) {
+      ui.changeFolderBtn.textContent = t("重新导入");
+    } else {
+      ui.changeFolderBtn.textContent = t("更换文件夹");
+    }
+    ui.changeFolderBtn.hidden = state.status === "empty" && !state.items.length && state.importMode;
+    ui.pickBtn.disabled = busy || !supportsFSA || wasmFailed;
+    ui.importPickBtn.disabled = busy || wasmFailed;
+    for (const cb of ui.fileRows.querySelectorAll('input[data-role="select"]')) {
+      const tr = cb.closest("tr");
+      const item = tr ? itemById(Number(tr.dataset.id)) : null;
+      cb.disabled = busy || !item || !item.selectable;
+    }
+    for (const cb of ui.thumbGrid.querySelectorAll('input[data-role="select"]')) {
+      const card = cb.closest(".thumb-card");
+      const item = card ? itemById(Number(card.dataset.id)) : null;
+      cb.checked = !!(item && item.selected);
+      cb.disabled = busy || !item || !item.selectable;
+    }
+    renderPresetSelect();
+    updateSaveIndicator();
+    updateCacheUI();
+    syncViewSeg();
+    updateActionUI();
+  }
+
+  // ------------------------------------------------------------- state resets
+  function hideSummary() {
+    ui.summaryBanner.hidden = true;
+  }
+
+  function showSummary(stamp, text, opts = {}) {
+    ui.summaryStamp.textContent = stamp;
+    ui.summaryText.innerHTML = text;
+    const showActions = !!opts.actions && exportableDoneCount() > 0;
+    ui.summaryActions.hidden = !showActions;
+    if (ui.shareZipBtn) {
+      let canShare = false;
+      try { canShare = typeof navigator.share === "function" && typeof navigator.canShare === "function"; } catch (_) { canShare = false; }
+      ui.shareZipBtn.hidden = !showActions || !canShare;
+    }
+    ui.summaryBanner.hidden = false;
+  }
+
+  function resetRunStates() {
+    let changed = false;
+    for (const it of state.items) {
+      if (it.status === "done" || it.status === "failed") {
+        it.status = "idle";
+        it.result = null;
+        it.resultBlob = null;
+        it.error = null;
+        changed = true;
+      }
+    }
+    if (!ui.summaryBanner.hidden) { ui.summaryBanner.hidden = true; changed = true; }
+    return changed;
+  }
+
+  // Only these fields change the inspector preview. Quality, PNG compression,
+  // suffix, output location and engine do not — re-rendering for them decoded
+  // and re-encoded the whole preview for no reason while dragging sliders.
+  function previewSignature(s = settings) {
+    return [s.mode, s.shortEdge, s.longEdge, s.fitW, s.fitH, s.percent, s.format,
+      s.background, s.noUpscale].join("|");
+  }
+
+  function commitSettings({ rows = false } = {}) {
+    if (!settings.suffixEdited) settings.suffix = buildAutoSuffix(settings);
+    const hadRun = resetRunStates();
+    if (hadRun) rows = true;
+    saveSettings();
+    renderSettings();
+    if (rows) applyView({ animate: false });
+    refreshStats();
+    const sig = previewSignature();
+    if (sig !== lastPreviewSig) renderPreviewDebounced(150);
+    if (lb.open) refreshLightboxMeta();
+  }
+
+  // ------------------------------------------------------------- stats/selection
+  function applySelectAllState(selectableCount, selectedCount) {
+    ui.selectAll.disabled = isBusy() || selectableCount === 0;
+    ui.selectAll.checked = selectableCount > 0 && selectedCount === selectableCount;
+    ui.selectAll.indeterminate = selectedCount > 0 && selectedCount < selectableCount;
+  }
+
+  function refreshStats() {
+    let selectable = 0, selCount = 0, bytes = 0;
+    for (const i of state.items) {
+      if (!i.selectable) continue;
+      selectable++;
+      if (i.selected) { selCount++; bytes += i.size || 0; }
+    }
+    state.selCount = selCount;
+    state.selBytes = bytes;
+    ui.statTotal.textContent = String(state.items.length);
+    ui.statSelected.textContent = String(selCount);
+    ui.statSize.textContent = formatBytes(bytes);
+    applySelectAllState(selectable, selCount);
+    updateActionUI();
+    if (lb.open) updateLightboxSelectBtn();
+  }
+
+  function syncSelectAll() {
+    let selectable = 0, selCount = 0;
+    for (const i of state.items) {
+      if (!i.selectable) continue;
+      selectable++;
+      if (i.selected) selCount++;
+    }
+    applySelectAllState(selectable, selCount);
+  }
+
+  // ------------------------------------------------------------- table render
+  function itemById(id) {
+    return state.items.find((i) => i.id === id) || null;
+  }
+
+  function rowEl(id) {
+    return ui.fileRows.querySelector(`tr[data-id="${id}"]`);
+  }
+
+  function cardEl(id) {
+    return ui.thumbGrid.querySelector(`.thumb-card[data-id="${id}"]`);
+  }
+
+  function rowHtml(item, index) {
+    const busy = isBusy();
+    const meta = item.meta;
+    const classes = [];
+    if (item.selected) classes.push("is-selected");
+    if (item.id === state.activeId) classes.push("is-active");
+    if (item.status === "working") classes.push("is-working");
+    if (item.status === "error") classes.push("is-unreadable");
+
+    const inFmt = meta ? meta.format : guessFormat(item.name);
+    const chipCls = meta || item.status !== "error" ? `fmt-${esc(inFmt)}` : "fmt-error";
+    const chipText = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
+    const rel = item.dirRel.length ? item.dirRel.join("/") + " / " : t("根目录");
+    const orient = meta && meta.orientation && meta.orientation !== 1 ? t(" · EXIF 方向 {n}", { n: meta.orientation }) : "";
+    const fileSub = item.status === "error" ? `${rel}` : `${rel}${orient}`;
+    const fileName = `<div class="file-main"><div class="file-name" title="${esc(item.relPath)}">${esc(item.name)}</div><span class="fmt-chip ${chipCls}">${esc(chipText)}</span></div>`;
+    const fileSubEl = `<div class="file-sub">${esc(fileSub)}</div>`;
+
+    let origHtml = `<div class="dims">—</div>`;
+    if (meta) {
+      const mp = (meta.pixels / 1e6).toFixed(1);
+      origHtml = `<div class="dims">${meta.width} × ${meta.height}<small>${mp} MP</small></div>`;
+    } else if (item.status === "inspecting") {
+      origHtml = `<div class="dims">—<small>${t("读取中")}</small></div>`;
+    }
+
+    let outHtml = `<div class="dims out">—</div>`;
+    if (meta) {
+      const pred = computeDims(meta.width, meta.height, settings);
+      const predFmt = resolveOutFormat(meta.format, settings.format);
+      const done = item.status === "done" && item.result ? item.result.meta : null;
+      const ow = done ? done.width_out : pred.w;
+      const oh = done ? done.height_out : pred.h;
+      const ofmt = done ? done.format_out : predFmt;
+      const changed = ow !== meta.width || oh !== meta.height;
+      const pct = meta.width > 0 ? Math.round((ow / meta.width) * 100) : 100;
+      const small = `${fmtLabel(ofmt)} · ${changed ? pct + "%" : t("原尺寸")}`;
+      outHtml = `<div class="dims out${changed ? " is-changed" : ""}">${ow} × ${oh}<small>${esc(small)}</small></div>`;
+    }
+
+    let sizeHtml = `<span class="size-main">${item.size ? formatBytes(item.size) : "—"}</span>`;
+    if (item.status === "done" && item.result) {
+      sizeHtml += `<span class="size-out">→ ${formatBytes(item.result.sizeOut)}</span>`;
+    }
+
+    let badge = "", sub = "", subErr = false, subTitle = "";
+    switch (item.status) {
+      case "inspecting":
+        badge = `<span class="status status-idle"><i class="spinner"></i>${t("读取中")}</span>`;
+        break;
+      case "idle":
+        badge = `<span class="status status-idle">${t("待处理")}</span>`;
+        break;
+      case "working":
+        badge = `<span class="status status-working"><i class="spinner"></i>${t("处理中")}</span>`;
+        sub = item.engineHintText || t("正在缩放并写入…");
+        break;
+      case "done":
+        badge = `<span class="status status-done">${t("已完成")}</span>`;
+        sub = item.result ? item.result.name : "";
+        subTitle = sub;
+        break;
+      case "failed":
+        badge = `<span class="status status-failed">${t("失败")}</span>`;
+        sub = item.error || t("处理失败");
+        subTitle = sub;
+        subErr = true;
+        break;
+      case "error":
+        badge = `<span class="status status-error">${t("无法读取")}</span>`;
+        sub = item.error || "";
+        subTitle = sub;
+        subErr = true;
+        break;
+      default:
+        badge = `<span class="status status-idle">${t("待处理")}</span>`;
+    }
+    const subHtml = sub ? `<span class="status-sub${subErr ? " is-error" : ""}" title="${esc(subTitle)}">${esc(sub)}</span>` : "";
+
+    const cbDisabled = busy || !item.selectable;
+    const aria = esc(t("选择 {name}", { name: item.name }));
+    const style = index < 24 ? ` style="--i:${index}"` : "";
+    return `<tr data-id="${item.id}" class="${classes.join(" ")}"${style}>` +
+      `<td class="col-check"><label class="check"><input type="checkbox" data-role="select" ${item.selected ? "checked" : ""} ${cbDisabled ? "disabled" : ""} aria-label="${aria}"><span></span></label></td>` +
+      `<td class="col-file">${fileName}${fileSubEl}</td>` +
+      `<td class="col-dims">${origHtml}</td>` +
+      `<td class="col-dims">${outHtml}</td>` +
+      `<td class="col-size">${sizeHtml}</td>` +
+      `<td class="col-status">${badge}${subHtml}</td>` +
+      `</tr>`;
+  }
+
+  function renderRows({ animate = false } = {}) {
+    ui.fileRows.classList.toggle("no-row-anim", !animate);
+    ui.fileRows.innerHTML = state.items.map((item, i) => rowHtml(item, i)).join("");
+    syncSelectAll();
+  }
+
+  // ------------------------------------------------------------- thumbnail grid
+  function thumbStatusHtml(item) {
+    switch (item.status) {
+      case "inspecting": return `<span class="status status-idle"><i class="spinner"></i>${t("读取中")}</span>`;
+      case "working": return `<span class="status status-working"><i class="spinner"></i>${t("处理中")}</span>`;
+      case "done": return `<span class="status status-done">${t("已完成")}</span>`;
+      case "failed": return `<span class="status status-failed">${t("失败")}</span>`;
+      case "error": return `<span class="status status-error">${t("无法读取")}</span>`;
+      default: return "";
+    }
+  }
+
+  function thumbPhHtml(item) {
+    if (item.status === "error") return `<em>${t("无法读取")}</em>`;
+    if (!item.meta) return `<i class="spinner"></i>`;
+    const label = fmtLabel(item.meta.format) || "IMG";
+    if (item.thumbState === "failed") return `<b>${esc(label)}</b><small>${t("无预览")}</small>`;
+    return `<b>${esc(label)}</b><small><i class="spinner"></i>${t("显影中")}</small>`;
+  }
+
+  function thumbDimsText(item) {
+    const meta = item.meta;
+    if (item.status === "error") return t("无法读取");
+    if (!meta) return t("读取中…");
+    const pred = computeDims(meta.width, meta.height, settings);
+    const done = item.status === "done" && item.result ? item.result.meta : null;
+    const ow = done ? done.width_out : pred.w;
+    const oh = done ? done.height_out : pred.h;
+    return `${meta.width}×${meta.height} → ${ow}×${oh}`;
+  }
+
+  function thumbSizeText(item) {
+    const base = item.size ? formatBytes(item.size) : "—";
+    if (item.status === "done" && item.result) return `${base} → ${formatBytes(item.result.sizeOut)}`;
+    return base;
+  }
+
+  function thumbHtml(item, index) {
+    const busy = isBusy();
+    const meta = item.meta;
+    const classes = ["thumb-card"];
+    if (item.selected) classes.push("is-selected");
+    if (item.id === state.activeId) classes.push("is-active");
+    if (item.status === "working") classes.push("is-working");
+    if (item.status === "error") classes.push("is-unreadable");
+
+    const inFmt = meta ? meta.format : guessFormat(item.name);
+    const chipCls = meta || item.status !== "error" ? `fmt-${inFmt}` : "fmt-error";
+    const chipText = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
+    const cbDisabled = busy || !item.selectable;
+    const aria = esc(t("选择 {name}", { name: item.name }));
+    const hasThumb = !!item.thumbUrl;
+    const statusHtml = thumbStatusHtml(item);
+    const num = String(index + 1).padStart(2, "0");
+    const style = index < 40 ? ` style="--i:${index}"` : "";
+    return `<article class="${classes.join(" ")}" data-id="${item.id}"${style}>` +
+      `<div class="thumb-frame">` +
+        `<div class="thumb-ph"${hasThumb ? " hidden" : ""}>${thumbPhHtml(item)}</div>` +
+        `<img class="thumb-img" alt="" draggable="false"${hasThumb ? ` src="${esc(item.thumbUrl)}"` : " hidden"}>` +
+        `<label class="check thumb-check"><input type="checkbox" data-role="select" ${item.selected ? "checked" : ""} ${cbDisabled ? "disabled" : ""} aria-label="${aria}"><span></span></label>` +
+        `<span class="fmt-chip thumb-fmt ${chipCls}">${esc(chipText)}</span>` +
+        `<span class="thumb-no">${num}</span>` +
+        `<div class="thumb-status"${statusHtml ? "" : " hidden"}>${statusHtml}</div>` +
+      `</div>` +
+      `<div class="thumb-meta">` +
+        `<div class="thumb-name" title="${esc(item.relPath)}">${esc(item.name)}</div>` +
+        `<div class="thumb-sub"><span class="thumb-dims">${esc(thumbDimsText(item))}</span><span class="thumb-size">${esc(thumbSizeText(item))}</span></div>` +
+      `</div>` +
+    `</article>`;
+  }
+
+  function patchCard(item) {
+    const card = cardEl(item.id);
+    if (!card) return;
+    const busy = isBusy();
+    card.classList.toggle("is-selected", !!item.selected);
+    card.classList.toggle("is-active", item.id === state.activeId);
+    card.classList.toggle("is-working", item.status === "working");
+    card.classList.toggle("is-unreadable", item.status === "error");
+
+    const cb = card.querySelector('input[data-role="select"]');
+    if (cb) { cb.checked = !!item.selected; cb.disabled = busy || !item.selectable; }
+
+    const meta = item.meta;
+    const inFmt = meta ? meta.format : guessFormat(item.name);
+    const chip = card.querySelector(".thumb-fmt");
+    if (chip) {
+      chip.className = `fmt-chip thumb-fmt ${meta || item.status !== "error" ? `fmt-${inFmt}` : "fmt-error"}`;
+      chip.textContent = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
+    }
+    const dims = card.querySelector(".thumb-dims");
+    if (dims) dims.textContent = thumbDimsText(item);
+    const size = card.querySelector(".thumb-size");
+    if (size) size.textContent = thumbSizeText(item);
+
+    const statusWrap = card.querySelector(".thumb-status");
+    if (statusWrap) {
+      const html = thumbStatusHtml(item);
+      statusWrap.innerHTML = html;
+      statusWrap.hidden = !html;
+    }
+
+    const ph = card.querySelector(".thumb-ph");
+    const img = card.querySelector(".thumb-img");
+    if (img) {
+      if (item.thumbUrl) {
+        if (img.getAttribute("src") !== item.thumbUrl) img.src = item.thumbUrl;
+        img.hidden = false;
+        if (ph) ph.hidden = true;
+      } else {
+        img.hidden = true;
+        img.removeAttribute("src");
+        if (ph) { ph.hidden = false; ph.innerHTML = thumbPhHtml(item); }
+      }
+    }
+  }
+
+  function disconnectThumbObserver() {
+    if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
+    thumbVisible.clear();
+  }
+
+  function renderGrid({ animate = false } = {}) {
+    disconnectThumbObserver();
+    ui.thumbGrid.classList.toggle("no-row-anim", !animate);
+    ui.thumbGrid.innerHTML = "";
+    const items = state.items;
+    if (!items.length || settings.view !== "grid" || ui.gridWrap.hidden) return;
+    const gen = ++gridRenderGen;
+    const attachObserver = () => {
+      if (gen !== gridRenderGen || settings.view !== "grid") return;
+      if (typeof IntersectionObserver === "function") {
+        thumbObserver = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            const id = Number(entry.target.dataset.id);
+            const item = itemById(id);
+            if (!item) continue;
+            if (entry.isIntersecting) {
+              thumbVisible.add(id);
+              queueThumb(item);
+            } else {
+              thumbVisible.delete(id);
+            }
+          }
+        }, { root: ui.gridWrap, rootMargin: "240px 0px" });
+        for (const card of ui.thumbGrid.querySelectorAll(".thumb-card")) thumbObserver.observe(card);
+      } else {
+        for (const item of items) queueThumb(item);
+      }
+    };
+    if (items.length <= GRID_RENDER_CHUNK) {
+      ui.thumbGrid.innerHTML = items.map((item, i) => thumbHtml(item, i)).join("");
+      attachObserver();
+      return;
+    }
+    // Very large folders: append a chunk per frame so the main thread stays
+    // responsive instead of parsing thousands of cards in one innerHTML call.
+    let i = 0;
+    const step = () => {
+      if (gen !== gridRenderGen) return;
+      const chunk = items.slice(i, i + GRID_RENDER_CHUNK);
+      ui.thumbGrid.insertAdjacentHTML("beforeend", chunk.map((item, k) => thumbHtml(item, i + k)).join(""));
+      i += chunk.length;
+      if (i < items.length) requestAnimationFrame(step);
+      else attachObserver();
+    };
+    requestAnimationFrame(step);
+  }
+
+  function dropQueuedThumbs() {
+    for (const id of thumbQueue) {
+      const it = itemById(id);
+      if (it && it.thumbState === "queued") it.thumbState = "idle";
+    }
+    thumbQueue = [];
+  }
+
+  function queueThumb(item) {
+    if (!item || !item.meta || item.status === "error" || item.thumbUrl) return;
+    if (item.thumbState === "queued" || item.thumbState === "loading" || item.thumbState === "done" || item.thumbState === "failed") return;
+    item.thumbState = "queued";
+    thumbQueue.push(item.id);
+    pumpThumbs();
+  }
+
+  function maybeQueueThumb(item) {
+    if (!item || !item.meta || item.thumbUrl || settings.view !== "grid" || ui.gridWrap.hidden) return;
+    if (item.thumbState !== "idle") return;
+    // Visibility is decided exclusively by IntersectionObserver. Reading
+    // getBoundingClientRect right after patchCard forced a synchronous reflow
+    // for every single image during scanning and processing.
+    if (!thumbObserver || state.items.length <= 40) thumbVisible.add(item.id);
+    if (!thumbObserver || thumbVisible.has(item.id)) queueThumb(item);
+  }
+
+  function pumpThumbs() {
+    const maxActive = Math.max(1, thumbPoolSize());
+    while (thumbActive < maxActive && thumbQueue.length) {
+      const id = thumbQueue.shift();
+      const item = itemById(id);
+      if (!item || !item.meta || item.thumbUrl || item.thumbState !== "queued") continue;
+      thumbActive++;
+      generateThumb(item, thumbGen).catch(() => { /* handled inside */ }).finally(() => {
+        thumbActive = Math.max(0, thumbActive - 1);
+        pumpThumbs();
+      });
+    }
+  }
+
+  function cacheFolderKey(item) {
+    if (item && item.folderKey) return item.folderKey;
+    return state.importMode ? "import" : `dir:${state.dirName || ""}`;
+  }
+
+  function itemMtime(item) {
+    return Number(item.mtime || (item.file && item.file.lastModified)) || 0;
+  }
+
+  function thumbCacheKey(item, side) {
+    return `${THUMB_CACHE_VERSION}|${cacheFolderKey(item)}|${item.relPath}|${item.size || 0}|${itemMtime(item)}|${side}`;
+  }
+
+  function inspectCacheKey(item) {
+    return `${META_CACHE_VERSION}|${cacheFolderKey(item)}|${item.relPath}|${item.size || 0}|${itemMtime(item)}`;
+  }
+
+  function updateCacheUI() {
+    if (!ui.cacheInfo) return;
+    const meta = cacheStats.metaCount ? t(" · 信息 {n} 条", { n: cacheStats.metaCount }) : "";
+    ui.cacheInfo.textContent = cacheStats.count || cacheStats.metaCount
+      ? t("缩略图缓存：{bytes}{count}{meta}", { bytes: formatBytes(cacheStats.bytes), count: cacheStats.count ? t("（{n} 张）", { n: cacheStats.count }) : "", meta })
+      : t("缩略图缓存：0 B");
+    ui.clearCacheBtn.disabled = isBusy() || (cacheStats.bytes <= 0 && cacheStats.count <= 0 && cacheStats.metaCount <= 0);
+  }
+
+  async function loadThumbCacheStats() {
+    const index = await idbGetAll("cacheIndex");
+    const metas = await idbGetAll("meta");
+    let bytes = 0;
+    for (const e of index) bytes += Number(e && e.bytes) || 0;
+    cacheStats = { bytes, count: index.length, metaCount: metas.length };
+    cacheStatsLoaded = true;
+    updateCacheUI();
+  }
+
+  async function resolveThumbCacheBudget() {
+    if (thumbCacheBudgetOverridden) return thumbCacheBudget;
+    try {
+      if (navigator.storage && typeof navigator.storage.estimate === "function") {
+        const est = await navigator.storage.estimate();
+        const quota = Number(est && est.quota) || 0;
+        if (quota > 0) {
+          thumbCacheBudget = Math.max(
+            THUMB_CACHE_MIN_BUDGET,
+            Math.min(THUMB_CACHE_LIMIT, Math.floor(quota * THUMB_CACHE_QUOTA_RATIO))
+          );
+        }
+      }
+    } catch (_) { /* keep the default budget */ }
+    return thumbCacheBudget;
+  }
+
+  function requestPersistentStorage() {
+    if (persistRequested) return;
+    persistRequested = true;
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === "function") {
+        navigator.storage.persist().catch(() => {});
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function cacheEntryBytes(e) {
+    return Number(e && (e.bytes || (e.blob && e.blob.size))) || 0;
+  }
+
+  // Startup / on-demand maintenance: drop legacy-version entries, expire cold
+  // entries by idle time, then enforce the thumbnail size budget with LRU eviction.
+  function runCacheMaintenance() {
+    if (cacheMaintenancePromise) return cacheMaintenancePromise;
+    cacheMaintenancePromise = (async () => {
+      await resolveThumbCacheBudget();
+      const now = Date.now();
+      const thumbPrefix = `${THUMB_CACHE_VERSION}|`;
+      const metaPrefix = `${META_CACHE_VERSION}|`;
+      const exifPrefix = `${EXIF_CACHE_VERSION}|`;
+
+      // Thumbnails are tracked through the small cacheIndex store, so startup
+      // maintenance never has to materialise the blob records themselves.
+      const index = await idbGetAll("cacheIndex");
+      const indexed = new Set(index.map((e) => e && e.key).filter(Boolean));
+      // v2 databases (and hand-seeded/test data) can contain thumbnail blobs
+      // with no index record. A key cursor finds them without reading blobs.
+      for (const key of await idbKeys("thumbs")) {
+        if (indexed.has(key)) continue;
+        await idbDelete("thumbs", key);
+      }
+      const liveThumbs = [];
+      let bytes = 0;
+      for (const e of index) {
+        const key = e && typeof e.key === "string" ? e.key : null;
+        const lastUsed = Number(e && e.lastUsed) || 0;
+        if (!key || !key.startsWith(thumbPrefix) || now - lastUsed > CACHE_MAX_IDLE_MS) {
+          if (key) {
+            await idbDelete("thumbs", key);
+            await idbDelete("cacheIndex", key);
+          }
+          continue;
+        }
+        const sz = Number(e.bytes) || 0;
+        liveThumbs.push({ key, bytes: sz, lastUsed });
+        bytes += sz;
+      }
+      liveThumbs.sort((a, b) => a.lastUsed - b.lastUsed);
+      const target = thumbCacheBudget * THUMB_CACHE_TARGET_RATIO;
+      let count = liveThumbs.length;
+      for (const e of liveThumbs) {
+        if (bytes <= target) break;
+        await idbDelete("thumbs", e.key);
+        await idbDelete("cacheIndex", e.key);
+        bytes = Math.max(0, bytes - e.bytes);
+        count = Math.max(0, count - 1);
+      }
+
+      const metas = await idbGetAll("meta");
+      let metaCount = 0;
+      for (const e of metas) {
+        const key = e && typeof e.key === "string" ? e.key : null;
+        const lastUsed = Number(e && e.lastUsed) || 0;
+        if (!key || !key.startsWith(metaPrefix) || now - lastUsed > CACHE_MAX_IDLE_MS) {
+          if (key) await idbDelete("meta", key);
+          continue;
+        }
+        metaCount++;
+      }
+
+      const exifs = await idbGetAll("exif");
+      for (const e of exifs) {
+        const key = e && typeof e.key === "string" ? e.key : null;
+        const lastUsed = Number(e && e.lastUsed) || 0;
+        if (!key || !key.startsWith(exifPrefix) || now - lastUsed > CACHE_MAX_IDLE_MS) {
+          if (key) await idbDelete("exif", key);
+        }
+      }
+
+      cacheStats = { bytes, count, metaCount };
+      cacheStatsLoaded = true;
+      updateCacheUI();
+    })().catch(() => { /* cache is best-effort */ }).finally(() => {
+      cacheMaintenancePromise = null;
+    });
+    return cacheMaintenancePromise;
+  }
+
+  async function trimThumbCache() {
+    if (cacheTrimming) return;
+    if (!cacheStatsLoaded || cacheStats.bytes <= thumbCacheBudget) return;
+    cacheTrimming = true;
+    try {
+      const index = await idbGetAll("cacheIndex");
+      const live = [];
+      let bytes = 0;
+      for (const e of index) {
+        if (!e || typeof e.key !== "string") continue;
+        const sz = Number(e.bytes) || 0;
+        live.push({ key: e.key, bytes: sz, lastUsed: Number(e.lastUsed) || 0 });
+        bytes += sz;
+      }
+      live.sort((a, b) => a.lastUsed - b.lastUsed);
+      const target = thumbCacheBudget * THUMB_CACHE_TARGET_RATIO;
+      let count = live.length;
+      for (const e of live) {
+        if (bytes <= target) break;
+        await idbDelete("thumbs", e.key);
+        await idbDelete("cacheIndex", e.key);
+        bytes = Math.max(0, bytes - e.bytes);
+        count = Math.max(0, count - 1);
+      }
+      cacheStats = { bytes, count, metaCount: cacheStats.metaCount };
+      updateCacheUI();
+    } finally {
+      cacheTrimming = false;
+    }
+  }
+
+  async function clearThumbCache() {
+    if (isBusy()) return;
+    await idbClear("thumbs");
+    await idbClear("cacheIndex");
+    await idbClear("meta");
+    await idbClear("exif");
+    cacheStats = { bytes: 0, count: 0, metaCount: 0 };
+    updateCacheUI();
+    toast(t("本地缓存已清除（缩略图、图片信息、EXIF；当前画面保留）"), "info", 3000);
+  }
+
+  function attachThumb(item, blob) {
+    if (!item || !blob) return;
+    if (item.thumbUrl) { try { URL.revokeObjectURL(item.thumbUrl); } catch (_) { /* ignore */ } }
+    item.thumbUrl = URL.createObjectURL(blob);
+    item.thumbState = "done";
+    patchCard(item);
+  }
+
+  async function generateThumb(item, gen) {
+    item.thumbState = "loading";
+    const side = thumbMaxSide();
+    const key = thumbCacheKey(item, side);
+    try {
+      const cached = await idbGet("thumbs", key);
+      if (gen !== thumbGen) return;
+      if (cached && cached.blob) {
+        state.thumbHits++;
+        const now = Date.now();
+        if (now - (Number(cached.lastUsed) || 0) > CACHE_TOUCH_INTERVAL_MS) {
+          idbPutThumb({ ...cached, key, bytes: cached.bytes || cached.blob.size, lastUsed: now }).catch(() => {});
+        }
+        attachThumb(item, cached.blob);
+        return;
+      }
+      state.thumbMisses++;
+      const file = item.file || await item.fileHandle.getFile();
+      item.file = file;
+      const meta = item.meta;
+      const scale = Math.min(1, side / Math.max(meta.width, meta.height));
+      const rw = Math.max(1, Math.round(meta.width * scale));
+      const rh = Math.max(1, Math.round(meta.height * scale));
+      const reply = await thumbPool.request(file, rw, rh, THUMB_QUALITY);
+      if (gen !== thumbGen) return;
+      const blob = reply.blob;
+      const entry = {
+        key, blob, bytes: blob.size, relPath: item.relPath, width: reply.width || rw, height: reply.height || rh,
+        targetSide: side, created: Date.now(), lastUsed: Date.now(),
+      };
+      const saved = await idbPutThumb(entry);
+      if (saved) {
+        if (cacheMaintenancePromise) await cacheMaintenancePromise;
+        if (!cacheStatsLoaded) await loadThumbCacheStats();
+        else {
+          cacheStats.bytes += entry.bytes;
+          cacheStats.count += 1;
+          updateCacheUI();
+          trimThumbCache().catch(() => { /* ignore */ });
+        }
+      }
+      if (gen !== thumbGen) return;
+      attachThumb(item, blob);
+    } catch (_) {
+      if (gen !== thumbGen) return;
+      item.thumbState = "failed";
+      patchCard(item);
+    }
+  }
+
+  function releaseThumbs() {
+    thumbGen++;
+    thumbQueue = [];
+    disconnectThumbObserver();
+    for (const it of state.items) {
+      if (it.thumbUrl) {
+        try { URL.revokeObjectURL(it.thumbUrl); } catch (_) { /* ignore */ }
+        it.thumbUrl = null;
+      }
+    }
+  }
+
+  function syncViewSeg() {
+    const view = settings.view === "list" ? "list" : "grid";
+    const busy = isBusy();
+    for (const b of ui.viewSeg.querySelectorAll("button[data-view]")) {
+      const on = b.dataset.view === view;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.disabled = busy || (!state.dirHandle && !state.items.length);
+    }
+  }
+
+  function applyView({ animate = false } = {}) {
+    const view = settings.view === "list" ? "list" : "grid";
+    const hasItems = state.items.length > 0;
+    ui.gridWrap.hidden = !(hasItems && view === "grid");
+    ui.tableWrap.hidden = !(hasItems && view === "list");
+    if (view === "list") dropQueuedThumbs();
+    syncViewSeg();
+    if (!hasItems) { disconnectThumbObserver(); return; }
+    if (view === "grid") renderGrid({ animate });
+    else { disconnectThumbObserver(); renderRows({ animate }); }
+  }
+
+  function updateRow(item) {
+    const tr = rowEl(item.id);
+    if (tr) {
+      ui.fileRows.classList.add("no-row-anim");
+      const idx = state.items.indexOf(item);
+      tr.outerHTML = rowHtml(item, idx < 0 ? 0 : idx);
+    }
+    patchCard(item);
+    maybeQueueThumb(item);
+    // refreshStats() already updates the select-all state; doing it here for
+    // every image was another O(n) scan of the whole table.
+  }
+
+  function syncItemSelectionDom(item) {
+    const on = !!item.selected;
+    const tr = rowEl(item.id);
+    if (tr) {
+      tr.classList.toggle("is-selected", on);
+      const cb = tr.querySelector('input[data-role="select"]');
+      if (cb) cb.checked = on;
+    }
+    const card = cardEl(item.id);
+    if (card) {
+      card.classList.toggle("is-selected", on);
+      const cb = card.querySelector('input[data-role="select"]');
+      if (cb) cb.checked = on;
+    }
+    if (lb.open && lb.itemId === item.id) updateLightboxSelectBtn();
+  }
+
+  // ------------------------------------------------------------- directory scan
+  // Coalesce the per-image "inspecting" UI work into one frame. Writing to the
+  // DOM and then reading getBoundingClientRect for every image was the single
+  // biggest source of jank on large folders (3.4 s of forced layout / 300 imgs).
+  const scanUi = (() => {
+    let raf = 0;
+    let pending = [];
+    let ctx = null;
+    function schedule(seq, done, total, item, label) {
+      ctx = { seq, done, total, label, name: item ? item.name : "" };
+      if (item) pending.push(item);
+      if (raf) return;
+      raf = typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(flush)
+        : setTimeout(flush, 16);
+    }
+    function flush() {
+      if (raf) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+        else clearTimeout(raf);
+        raf = 0;
+      }
+      const c = ctx;
+      ctx = null;
+      const items = pending;
+      pending = [];
+      if (!c || c.seq !== state.scanSeq) return;
+      if (items.length) {
+        ui.fileRows.classList.add("no-row-anim");
+        for (const it of items) updateRow(it);
+      }
+      refreshStats();
+      setScanProgress(c.label || t("正在检测图片信息…"), `${c.done} / ${c.total}`, c.name);
+    }
+    function cancel() {
+      pending = [];
+      ctx = null;
+      if (raf) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+        else clearTimeout(raf);
+        raf = 0;
+      }
+    }
+    return { schedule, cancel, flush };
+  })();
+
+  // One session per scan: a single batched read for all meta keys and batched
+  // writes of the misses. Replaces ~600 individual IDB transactions per 300
+  // images with a handful, which is the main reason "detecting" felt slow.
+  function createInspectSession(items) {
+    const cache = new Map();
+    const pending = new Map();
+    const newKeys = new Set();
+    const keys = items.map((it) => inspectCacheKey(it)).filter(Boolean);
+    const ready = idbGetMany("meta", keys).then((found) => {
+      for (const [k, v] of found) cache.set(k, v);
+    });
+    return {
+      ready,
+      get(key) { return cache.get(key); },
+      put(key, meta, isNew) {
+        const entry = { key, meta, lastUsed: Date.now() };
+        cache.set(key, entry);
+        pending.set(key, entry);
+        if (isNew) newKeys.add(key);
+        if (pending.size >= INSPECT_WRITE_BATCH) return this.flush();
+        return Promise.resolve();
+      },
+      async flush() {
+        if (!pending.size) return;
+        const entries = [...pending.entries()];
+        pending.clear();
+        const fresh = newKeys.size;
+        newKeys.clear();
+        const ok = await idbPutMany("meta", entries);
+        if (ok && fresh && cacheStatsLoaded) {
+          cacheStats.metaCount += fresh;
+          updateCacheUI();
+        }
+      },
+    };
+  }
+
+  async function walkDirectory(dir, dirRel, isRoot, out, subOut) {
+    const entries = [];
+    try {
+      for await (const [name, handle] of dir.entries()) entries.push([name, handle]);
+    } catch (err) {
+      if (isRoot) throw err;
+      return;
+    }
+    // Reserve output slots in entry order, then fill file metadata with a small
+    // concurrency window. Directory recursion stays sequential to preserve order.
+    const slots = [];
+    for (const [name, handle] of entries) {
+      if (name.startsWith(".")) continue;
+      if (handle.kind === "directory") {
+        if (!settings.recursive) continue;
+        if (isRoot && settings.outputMode === "subfolder" && subOut && name === subOut) continue;
+        await walkDirectory(handle, [...dirRel, name], false, out, subOut);
+      } else if (handle.kind === "file" && isSupportedFile(name)) {
+        // Record the reserved position now: recursive directories encountered
+        // later will append to out, so the slots are not necessarily contiguous.
+        slots.push({ name, handle, index: out.length });
+        out.push(null);
+      }
+    }
+    if (!slots.length) return;
+    let cursor = 0;
+    const readOne = async () => {
+      while (cursor < slots.length) {
+        const pos = cursor++;
+        const { name, handle, index } = slots[pos];
+        let file = null, size = 0, mtime = 0, preError = null;
+        try {
+          file = await handle.getFile();
+          size = file.size;
+          mtime = Number(file.lastModified) || 0;
+        } catch (err) {
+          preError = friendlyError(err);
+        }
+        out[index] = {
+          name, dirRel, dirHandle: dir, fileHandle: handle, file, size, mtime, preError,
+          sortKey: (dirRel.length ? dirRel.join("/") + "/" : "") + name,
+        };
+      }
+    };
+    await Promise.all(Array.from(
+      { length: Math.min(WALK_READ_CONCURRENCY, slots.length) },
+      () => readOne()
+    ));
+  }
+
+  function applyInspectResult(item, meta) {
+    if (meta && meta.ok) {
+      item.meta = meta;
+      item.status = "idle";
+      item.selectable = true;
+      item.selected = true;
+      item.error = null;
+    } else {
+      item.status = "error";
+      item.selectable = false;
+      item.selected = false;
+      item.error = (meta && meta.error) || t("无法读取图片信息");
+    }
+  }
+
+  async function inspectItem(item, session) {
+    if (item.status === "error") return;
+    const key = item.inspectKey || (item.inspectKey = inspectCacheKey(item));
+    if (key) {
+      const cached = session ? session.get(key) : await idbGet("meta", key);
+      if (cached && cached.meta && typeof cached.meta === "object") {
+        state.inspectHits++;
+        applyInspectResult(item, cached.meta);
+        const now = Date.now();
+        if (now - (Number(cached.lastUsed) || 0) > CACHE_TOUCH_INTERVAL_MS) {
+          if (session) session.put(key, cached.meta, false);
+          else idbPut("meta", { ...cached, lastUsed: now }, key).catch(() => {});
+        }
+        return;
+      }
+    }
+    state.inspectMisses++;
+    let resultMeta = null;
+    try {
+      const file = item.file || await item.fileHandle.getFile();
+      item.file = file;
+      item.size = item.size || file.size || 0;
+      if (!item.mtime && file.lastModified) item.mtime = file.lastModified;
+      const head = await file.slice(0, INSPECT_BYTES).arrayBuffer();
+      const reply = await workerClient.request("inspect", { bytes: head }, [head]);
+      resultMeta = reply.meta || { ok: false, error: t("无法读取图片信息") };
+    } catch (err) {
+      resultMeta = { ok: false, error: friendlyError(err) };
+    }
+    applyInspectResult(item, resultMeta);
+    if (session) {
+      await session.put(key, resultMeta, true);
+    } else {
+      const saved = await idbPut("meta", { key, meta: resultMeta, lastUsed: Date.now() }, key);
+      if (saved && cacheStatsLoaded) {
+        cacheStats.metaCount += 1;
+        updateCacheUI();
+      }
+    }
+  }
+
+  function resetForScan(folderText) {
+    state.status = "scanning";
+    state.cancelRequested = false;
+    releaseThumbs();
+    state.items = [];
+    state.activeId = null;
+    ui.summaryBanner.hidden = true;
+    ui.summaryActions.hidden = true;
+    clearPreview();
+    renderExifPanel(null);
+    ui.folderName.textContent = folderText || t("未命名文件夹");
+    ui.folderName.classList.remove("is-empty");
+    ui.emptyState.hidden = true;
+    ui.viewSeg.hidden = false;
+    closeLightbox();
+  }
+
+  function makeItem(fields) {
+    return {
+      id: state.nextId++,
+      index: 0,
+      name: fields.name,
+      dirRel: fields.dirRel || [],
+      relPath: fields.relPath || fields.name,
+      folderKey: fields.folderKey || (state.importMode ? "import" : `dir:${state.dirName || ""}`),
+      fileHandle: fields.fileHandle || null,
+      dirHandle: fields.dirHandle || null,
+      file: fields.file || null,
+      size: fields.size || 0,
+      mtime: fields.mtime || (fields.file && fields.file.lastModified) || 0,
+      meta: null,
+      selected: false,
+      selectable: false,
+      status: fields.preError ? "error" : "inspecting",
+      result: null,
+      resultBlob: null,
+      error: fields.preError || null,
+      thumbUrl: null,
+      thumbState: "idle",
+      exif: null,
+      plan: null,
+      engineHintText: "",
+    };
+  }
+
+  // Shared inspection loop for folder scans and imports. Cache lookups and
+  // writes are batched; DOM updates happen at most once per animation frame.
+  async function runInspection(seq, label) {
+    const total = state.items.length;
+    if (!total) return;
+    scanUi.cancel();
+    setScanProgress(label, `0 / ${total}`, "");
+    const session = createInspectSession(state.items);
+    await session.ready;
+    if (seq !== state.scanSeq) return;
+    let cursor = 0, done = 0;
+    const runner = async () => {
+      while (cursor < total) {
+        if (seq !== state.scanSeq) return;
+        const item = state.items[cursor++];
+        await inspectItem(item, session);
+        done++;
+        if (seq !== state.scanSeq) return;
+        scanUi.schedule(seq, done, total, item, label);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(INSPECT_CONCURRENCY, total) }, () => runner()));
+    await session.flush();
+    if (seq !== state.scanSeq) return;
+    scanUi.flush();
+  }
+
+  async function scanCurrent() {
+    if (!state.dirHandle) return;
+    const seq = ++state.scanSeq;
+    state.importMode = false;
+    resetForScan(state.dirName || t("未命名文件夹"));
+    ui.rescanBtn.hidden = false;
+    ui.changeFolderBtn.hidden = false;
+    ui.changeFolderBtn.textContent = t("更换文件夹");
+    renderEmptyModeUI();
+    renderSettings();
+    applyView({ animate: false });
+    refreshStats();
+    setScanProgress(t("正在扫描文件夹…"), "—", "");
+
+    const found = [];
+    const subOut = settings.outputMode === "subfolder" ? sanitizeSubfolder(settings.subfolder) : "";
+    try {
+      await walkDirectory(state.dirHandle, [], true, found, subOut);
+    } catch (err) {
+      if (seq !== state.scanSeq) return;
+      handleRootScanFailure(err);
+      return;
+    }
+    if (seq !== state.scanSeq) return;
+
+    found.sort((a, b) => compareNames(a.sortKey, b.sortKey));
+    state.items = found.map((f, idx) => {
+      const it = makeItem({
+        name: f.name, dirRel: f.dirRel, relPath: (f.dirRel.length ? f.dirRel.join("/") + "/" : "") + f.name,
+        folderKey: `dir:${state.dirName || ""}`,
+        fileHandle: f.fileHandle, dirHandle: f.dirHandle, file: f.file, size: f.size, mtime: f.mtime, preError: f.preError,
+      });
+      it.index = idx;
+      return it;
+    });
+
+    applyView({ animate: state.items.length <= 200 });
+    refreshStats();
+
+    const total = state.items.length;
+    if (!total) {
+      finishScan(seq, 0);
+      return;
+    }
+    await runInspection(seq, t("正在检测图片信息…"));
+    if (seq !== state.scanSeq) return;
+    finishScan(seq, total);
+  }
+
+  async function importFiles(fileList) {
+    const files = Array.from(fileList || []).filter((file) => file && isSupportedFile(file.name || ""));
+    ui.fileInput.value = "";
+    if (isBusy()) return;
+    if (!files.length) {
+      toast(t("没有找到支持的图片（JPG / PNG / WebP / BMP / GIF / TIFF）"), "error", 3600);
+      return;
+    }
+    const seq = ++state.scanSeq;
+    state.importMode = true;
+    state.dirHandle = null;
+    state.dirName = t("导入的图片");
+    requestPersistentStorage();
+    resetForScan(state.dirName);
+    ui.rescanBtn.hidden = true;
+    ui.changeFolderBtn.hidden = false;
+    ui.changeFolderBtn.textContent = t("重新导入");
+    renderEmptyModeUI();
+    renderSettings();
+    refreshStats();
+    setScanProgress(t("正在读取导入的文件…"), `0 / ${files.length}`, "");
+
+    const sorted = files.slice().sort((a, b) => compareNames(a.name, b.name));
+    state.items = sorted.map((file, idx) => {
+      const it = makeItem({ name: file.name, dirRel: [], relPath: file.name, folderKey: "import", file, size: file.size || 0, mtime: file.lastModified || 0 });
+      it.index = idx;
+      return it;
+    });
+    applyView({ animate: state.items.length <= 200 });
+    refreshStats();
+    const total = state.items.length;
+    await runInspection(seq, t("正在检测图片信息…"));
+    if (seq !== state.scanSeq) return;
+    finishScan(seq, total);
+  }
+
+  function handleRootScanFailure(err) {
+    state.dirHandle = null;
+    state.dirName = "";
+    state.items = [];
+    state.activeId = null;
+    state.status = "empty";
+    hideProgress();
+    ui.folderName.textContent = t("尚未选择");
+    ui.folderName.classList.add("is-empty");
+    ui.rescanBtn.hidden = true;
+    ui.changeFolderBtn.hidden = true;
+    ui.viewSeg.hidden = true;
+    disconnectThumbObserver();
+    ui.gridWrap.hidden = true;
+    ui.tableWrap.hidden = true;
+    ui.emptyState.hidden = false;
+    clearPreview();
+    renderEmptyModeUI();
+    renderSettings();
+    refreshStats();
+    toast(t("读取文件夹失败：{err}", { err: friendlyError(err) }), "error", 5200);
+  }
+
+  function finishScan(seq, total) {
+    if (seq !== state.scanSeq) return;
+    state.status = "ready";
+    hideProgress();
+    if (!total) {
+      disconnectThumbObserver();
+      ui.gridWrap.hidden = true;
+      ui.tableWrap.hidden = true;
+      ui.emptyState.hidden = false;
+      renderEmptyModeUI();
+    }
+    renderSettings();
+    refreshStats();
+    renderPreviewNow();
+    if (total) {
+      const bad = state.items.filter((i) => i.status === "error").length;
+      if (bad) toast(t("已载入 {n} 张图片，其中 {bad} 张无法读取", { n: total, bad }), "info", 4600);
+      else toast(t("已载入 {n} 张图片", { n: total }), "success", 2600);
+    } else {
+      toast(t("这个文件夹里没有找到支持的图片（JPG / PNG / WebP / BMP / GIF / TIFF）"), "error", 4600);
+    }
+  }
+
+  async function loadFolder(handle) {
+    state.dirHandle = handle;
+    state.dirName = handle.name || t("未命名文件夹");
+    state.importMode = false;
+    closeSheet();
+    await addRecentDir(handle);
+    requestPersistentStorage();
+    await scanCurrent();
+  }
+
+  async function pickFolder() {
+    if (isBusy()) return;
+    if (!supportsFSA) {
+      toast(t("当前浏览器不支持目录写入，请使用桌面版 Chrome 或 Edge"), "error", 5200);
+      return;
+    }
+    const startIn = recentDirs[0] && recentDirs[0].handle;
+    let handle;
+    try {
+      const baseOpts = { id: "imgresizer-images", mode: "readwrite" };
+      try {
+        handle = await window.showDirectoryPicker(startIn ? { ...baseOpts, startIn } : baseOpts);
+      } catch (err) {
+        if (startIn && err && err.name === "TypeError") {
+          handle = await window.showDirectoryPicker(baseOpts);
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      toast(t("无法打开文件夹：{err}", { err: friendlyError(err) }), "error", 5200);
+      return;
+    }
+    if (!handle) return;
+    await loadFolder(handle);
+  }
+
+  async function resumeFolder(entry) {
+    if (isBusy() || !entry || !entry.handle) return;
+    if (!supportsFSA) { toast(t("当前浏览器不支持继续上次文件夹"), "error", 3600); return; }
+    const handle = entry.handle;
+    let permitted = false;
+    try {
+      // Must be the first await inside the click gesture (permission prompt).
+      if (typeof handle.requestPermission === "function") {
+        permitted = (await handle.requestPermission({ mode: "readwrite" })) === "granted";
+      } else if (typeof handle.queryPermission === "function") {
+        permitted = (await handle.queryPermission({ mode: "readwrite" })) === "granted";
+      } else {
+        permitted = true;
+      }
+    } catch (_) {
+      permitted = false;
+    }
+    if (!permitted) {
+      // Silent graceful fallback: let the user pick the folder again.
+      await pickFolder();
+      return;
+    }
+    await loadFolder(handle);
+  }
+
+  async function ensureWritePermission(handle) {
+    const opts = { mode: "readwrite" };
+    if (typeof handle.queryPermission === "function") {
+      let st = await handle.queryPermission(opts);
+      if (st === "granted") return true;
+      if (typeof handle.requestPermission === "function") {
+        st = await handle.requestPermission(opts);
+        return st === "granted";
+      }
+      return false;
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------- progress UI
+  function setScanProgress(label, countText, file) {
+    ui.progressPanel.hidden = false;
+    ui.progressPanel.classList.add("is-indeterminate");
+    ui.progressLabel.textContent = label;
+    ui.progressCount.textContent = countText || "—";
+    ui.progressFile.textContent = file || "—";
+    ui.progressFill.style.width = "";
+    ui.cancelBtnMain.hidden = true;
+  }
+
+  function setRunProgress(label, countText, file, pct) {
+    ui.progressPanel.hidden = false;
+    ui.progressPanel.classList.remove("is-indeterminate");
+    ui.progressLabel.textContent = label;
+    ui.progressCount.textContent = countText;
+    ui.progressFile.textContent = file || "—";
+    ui.progressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    ui.cancelBtnMain.hidden = false;
+    ui.cancelBtnMain.disabled = state.cancelRequested;
+  }
+
+  function hideProgress() {
+    ui.progressPanel.hidden = true;
+    ui.progressPanel.classList.remove("is-indeterminate");
+    ui.progressFill.style.width = "0%";
+    ui.cancelBtnMain.hidden = true;
+  }
+
+  // ------------------------------------------------------------- preview
+  function clearPreview() {
+    previewToken++;
+    if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
+    if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+    ui.previewImg.hidden = true;
+    ui.previewImg.onload = null;
+    ui.previewImg.onerror = null;
+    ui.previewImg.removeAttribute("src");
+    ui.previewFrame.classList.remove("is-loading");
+    ui.previewInfo.hidden = true;
+    ui.pvStamp.hidden = true;
+    ui.pvResultRow.hidden = true;
+    ui.previewEmpty.hidden = false;
+    ui.previewEmptyText.innerHTML = DEFAULT_PREVIEW_HTML;
+  }
+
+  function setActiveItem(id) {
+    const prev = state.activeId;
+    if (prev === id) {
+      renderPreviewNow();
+      return;
+    }
+    state.activeId = id;
+    exifCollapsed = false;
+    for (const rid of [prev, id]) {
+      if (rid == null) continue;
+      const on = rid === state.activeId;
+      const tr = rowEl(rid);
+      if (tr) tr.classList.toggle("is-active", on);
+      const card = cardEl(rid);
+      if (card) card.classList.toggle("is-active", on);
+    }
+    renderPreviewNow();
+    if (lb.open && lb.itemId !== id) { /* lightbox navigates explicitly */ }
+    syncMobileBar();
+  }
+
+  function renderPreviewInfo(item) {
+    if (!item) {
+      ui.previewInfo.hidden = true;
+      ui.pvStamp.hidden = true;
+      ui.pvResultRow.hidden = true;
+      return;
+    }
+    ui.previewInfo.hidden = false;
+    ui.previewName.textContent = item.name;
+    ui.previewPath.textContent = item.dirRel.length ? item.dirRel.join(" / ") : (state.importMode ? t("导入文件") : t("根目录"));
+    ui.pvResult.classList.remove("is-good", "is-bad");
+    ui.pvStamp.className = "preview-stamp";
+
+    if (!item.meta) {
+      ui.pvOrig.textContent = "—";
+      ui.pvOut.textContent = "—";
+      ui.pvFmt.textContent = "—";
+      ui.pvFile.textContent = "—";
+      if (item.status === "error") {
+        ui.pvResultRow.hidden = false;
+        ui.pvResult.textContent = `无法读取：${item.error || t("未知错误")}`;
+        ui.pvResult.classList.add("is-bad");
+        ui.pvStamp.hidden = false;
+        ui.pvStamp.textContent = t("无法读取");
+        ui.pvStamp.classList.add("is-failed");
+      } else {
+        ui.pvResultRow.hidden = true;
+        ui.pvStamp.hidden = true;
+      }
+      return;
+    }
+
+    const meta = item.meta;
+    const pred = computeDims(meta.width, meta.height, settings);
+    const outFmt = resolveOutFormat(meta.format, settings.format);
+    const suffix = sanitizeSuffix(settings.suffix);
+    const ext = formatExt(outFmt);
+    const predictedName = `${baseName(item.name)}${suffix}.${ext}`;
+    const done = item.status === "done" && item.result ? item.result : null;
+
+    ui.pvOrig.textContent = `${meta.width} × ${meta.height}`;
+    ui.pvOut.textContent = done
+      ? `${done.meta.width_out} × ${done.meta.height_out}`
+      : `${pred.w} × ${pred.h}`;
+    ui.pvFmt.textContent = `${fmtLabel(meta.format)} → ${fmtLabel(done ? done.meta.format_out : outFmt)}`;
+    ui.pvFile.textContent = done ? done.name : predictedName;
+
+    if (done) {
+      ui.pvResultRow.hidden = false;
+      const eng = done.meta && done.meta.engine === "native" ? t("原生") : "WASM";
+      const fb = done.meta && done.meta.fallback ? t("（回退）") : "";
+      ui.pvResult.textContent = t("已写入 {name} · {size} · {eng}{fb}", { name: done.name, size: formatBytes(done.sizeOut), eng, fb });
+      ui.pvResult.classList.add("is-good");
+      ui.pvStamp.hidden = false;
+      ui.pvStamp.textContent = t("完成");
+      ui.pvStamp.classList.add("is-done");
+    } else if (item.status === "failed") {
+      ui.pvResultRow.hidden = false;
+      ui.pvResult.textContent = `失败：${item.error || t("处理失败")}`;
+      ui.pvResult.classList.add("is-bad");
+      ui.pvStamp.hidden = false;
+      ui.pvStamp.textContent = t("失败");
+      ui.pvStamp.classList.add("is-failed");
+    } else {
+      ui.pvResultRow.hidden = true;
+      ui.pvStamp.hidden = true;
+    }
+  }
+
+  function showPreviewPlaceholder(text) {
+    ui.previewImg.hidden = true;
+    ui.previewEmpty.hidden = false;
+    ui.previewEmptyText.textContent = text;
+  }
+
+  async function renderPreviewNow() {
+    if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
+    lastPreviewSig = previewSignature();
+    const token = ++previewToken;
+    const item = state.activeId != null ? itemById(state.activeId) : null;
+    renderPreviewInfo(item);
+    ensureExif(item);
+
+    if (!item) {
+      ui.previewFrame.classList.remove("is-loading");
+      ui.previewEmpty.hidden = false;
+      ui.previewEmptyText.innerHTML = DEFAULT_PREVIEW_HTML;
+      ui.previewImg.hidden = true;
+      return;
+    }
+    if (!item.meta) {
+      ui.previewFrame.classList.remove("is-loading");
+      showPreviewPlaceholder(item.status === "error" ? t("无法预览此图片") : t("读取中…"));
+      return;
+    }
+
+    ui.previewFrame.classList.add("is-loading");
+    ui.previewImg.hidden = true;
+    ui.previewEmpty.hidden = true;
+
+    try {
+      const file = item.file || await item.fileHandle.getFile();
+      item.file = file;
+      if (token !== previewToken) return;
+      const meta = item.meta;
+      const pred = computeDims(meta.width, meta.height, settings);
+      const outFmt = resolveOutFormat(meta.format, settings.format);
+      const scale = Math.min(1, PREVIEW_MAX_SIDE / Math.max(pred.w, pred.h));
+      const rw = Math.max(1, Math.round(pred.w * scale));
+      const rh = Math.max(1, Math.round(pred.h * scale));
+      // Generation runs on a worker: no createImageBitmap/canvas work on the
+      // main thread, and preview jobs jump ahead of queued thumbnails.
+      const reply = await thumbPool.requestPreview(file, rw, rh, outFmt, hexToRgb(settings.background));
+      if (token !== previewToken) return;
+      const blob = reply.blob;
+      if (!blob) throw new Error(t("无法生成预览"));
+
+      const url = URL.createObjectURL(blob);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = url;
+      const img = ui.previewImg;
+      img.onload = () => {
+        if (token !== previewToken) return;
+        ui.previewFrame.classList.remove("is-loading");
+      };
+      img.onerror = () => {
+        if (token !== previewToken) return;
+        ui.previewFrame.classList.remove("is-loading");
+        showPreviewPlaceholder(t("无法预览此图片"));
+      };
+      img.src = url;
+      img.hidden = false;
+      ui.previewEmpty.hidden = true;
+    } catch (_) {
+      if (token !== previewToken) return;
+      ui.previewFrame.classList.remove("is-loading");
+      showPreviewPlaceholder(t("无法预览此图片"));
+    }
+  }
+
+  function renderPreviewDebounced(delay = 120) {
+    if (previewTimer) clearTimeout(previewTimer);
+    if (state.activeId == null) { renderPreviewNow(); return; }
+    if (delay <= 0) { renderPreviewNow(); return; }
+    previewTimer = setTimeout(() => { previewTimer = 0; renderPreviewNow(); }, delay);
+  }
+
+  // ------------------------------------------------------------- EXIF inspector
+  const TAG_LABELS = {
+    254: t("子文件类型"), 255: t("子文件类型"), 256: t("图像宽度"), 257: t("图像高度"), 258: t("位深"), 259: t("压缩方式"),
+    262: t("光度解释"), 270: t("图像描述"), 271: t("相机厂商"), 272: t("相机型号"), 273: t("条带偏移"), 274: t("方向"),
+    277: t("每像素样本数"), 278: t("每行条带数"), 279: t("条带字节数"), 282: t("水平分辨率"), 283: t("垂直分辨率"),
+    284: t("平面配置"), 296: t("分辨率单位"), 305: t("处理软件"), 306: t("修改时间"), 315: t("作者"), 317: t("预测器"),
+    320: t("色彩表"), 322: t("瓦片宽度"), 323: t("瓦片高度"), 324: t("瓦片偏移"), 325: t("瓦片字节数"),
+    330: t("子图像"), 338: t("额外样本"), 339: t("样本格式"), 513: t("JPEG 缩略图偏移"), 514: t("JPEG 缩略图长度"),
+    529: t("YCbCr 系数"), 530: t("YCbCr 子采样"), 531: t("YCbCr 定位"), 532: t("参考黑白值"),
+    33432: t("版权"), 33434: t("曝光时间"), 33437: t("光圈值"), 33723: t("IPTC 元数据"), 34377: t("Photoshop 信息"),
+    34665: t("EXIF IFD 偏移"), 34850: t("曝光程序"), 34853: t("GPS IFD 偏移"), 34855: t("ISO 感光度"),
+    34864: t("感光度类型"), 34865: t("标准输出感光度"), 34866: t("推荐曝光指数"), 34867: t("ISO 速度"),
+    34868: t("ISO 速度纬度"), 34869: t("ISO 速度经度"), 36864: t("EXIF 版本"), 36867: t("拍摄时间"),
+    36868: t("数字化时间"), 37121: t("组件配置"), 37122: t("压缩位/像素"), 37377: t("快门速度值"),
+    37378: t("光圈值（APEX）"), 37379: t("亮度值"), 37380: t("曝光补偿"), 37381: t("最大光圈"),
+    37382: t("主体距离"), 37383: t("测光模式"), 37384: t("光源"), 37385: t("闪光灯"), 37386: t("焦距"),
+    37396: t("主体区域"), 37500: "MakerNote", 37510: t("用户注释"), 37520: t("亚秒（修改）"),
+    37521: t("亚秒（拍摄）"), 37522: t("亚秒（数字化）"), 40960: t("FlashPix 版本"), 40961: t("色彩空间"),
+    40962: t("有效像素宽"), 40963: t("有效像素高"), 40964: t("相关声音文件"), 40965: t("互操作 IFD 偏移"),
+    41483: t("闪光能量"), 41484: t("空间频率响应"), 41486: t("焦距（35mm 等效）"), 41487: t("焦距（35mm）"),
+    41488: t("焦距（35mm 胶片）"), 41492: t("主体位置"), 41493: t("曝光指数"), 41495: t("传感方式"),
+    41728: t("文件来源"), 41729: t("场景类型"), 41730: t("CFA 模式"), 41985: t("自定义渲染"),
+    41986: t("曝光模式"), 41987: t("白平衡"), 41988: t("数码变焦倍率"), 41989: t("35mm 等效焦距"),
+    41990: t("场景拍摄类型"), 41991: t("增益控制"), 41992: t("对比度"), 41993: t("饱和度"), 41994: t("锐度"),
+    41995: t("设备设置"), 41996: t("主体距离范围"), 41997: t("图像唯一 ID"), 42016: t("图像唯一 ID"),
+    42032: t("相机所有者"), 42033: t("机身序列号"), 42034: t("镜头规格"), 42035: t("镜头厂商"),
+    42036: t("镜头型号"), 42037: t("镜头序列号"), 42080: "Gamma",
+    0: t("GPS 版本"), 1: t("纬度方向"), 2: t("纬度"), 3: t("经度方向"), 4: t("经度"), 5: t("海拔方向"),
+    6: t("海拔"), 7: t("GPS 时间"), 8: t("GPS 卫星"), 9: t("GPS 状态"), 10: t("测量模式"), 11: t("精度因子"),
+    12: t("速度方向"), 13: t("速度"), 14: t("移动方向参考"), 15: t("移动方向"), 16: t("图像方向参考"),
+    17: t("图像方向"), 18: t("地图基准"), 19: t("目标纬度方向"), 20: t("目标纬度"), 21: t("目标经度方向"),
+    22: t("目标经度"), 23: t("目标方位参考"), 24: t("目标方位"), 25: t("目标距离参考"), 26: t("目标距离"),
+    27: t("处理方式"), 28: t("区域信息"), 29: t("GPS 日期"), 30: t("差分校正"), 31: t("水平定位误差"),
+    90001: t("纬度（十进制度）"), 90002: t("经度（十进制度）"),
+  };
+  const EXIF_GROUP_DEFS = [
+    { key: "camera", title: t("相机与镜头") },
+    { key: "exposure", title: t("曝光与色彩") },
+    { key: "time", title: t("时间记录") },
+    { key: "image", title: t("图像信息") },
+    { key: "gps", title: t("GPS 位置") },
+    { key: "other", title: t("其他 EXIF") },
+  ];
+  const EXIF_CAMERA_IDS = new Set([271, 272, 42032, 42033, 42034, 42035, 42036, 42037]);
+  const EXIF_EXPOSURE_IDS = new Set([
+    33434, 33437, 34850, 34855, 34864, 34865, 34866, 34867, 34868, 34869,
+    37377, 37378, 37379, 37380, 37381, 37382, 37383, 37384, 37385, 37386, 37396,
+    41483, 41484, 41486, 41487, 41488, 41492, 41493, 41495, 41728, 41729, 41730,
+    41985, 41986, 41987, 41988, 41989, 41990, 41991, 41992, 41993, 41994, 41995, 41996, 41997, 42016,
+  ]);
+  const EXIF_TIME_IDS = new Set([306, 36867, 36868, 37520, 37521, 37522, 36880, 36881, 36882]);
+
+  function exifGroupKey(field) {
+    const id = Number(field.id);
+    const tag = String(field.tag || "");
+    if (id === 90001 || id === 90002) return "gps";
+    if (/^GPS/i.test(tag)) return "gps";
+    if (id >= 0 && id <= 31) return "gps";
+    if (EXIF_CAMERA_IDS.has(id)) return "camera";
+    if (EXIF_EXPOSURE_IDS.has(id)) return "exposure";
+    if (EXIF_TIME_IDS.has(id)) return "time";
+    if (id === 274) return "image";
+    if ((id >= 254 && id <= 700) || id === 33432 || id === 33723 || id === 34377 || id === 34665 || id === 34853 || id === 40960 || id === 40961 || id === 40962 || id === 40963 || id === 40964 || id === 40965 || id === 36864 || id === 37121 || id === 37122 || id === 37510) return "image";
+    return "other";
+  }
+
+  function exifValueText(item, field) {
+    let val = String(field.value ?? "");
+    if (Number(field.id) === 274) {
+      let n = Number.parseInt(val, 10);
+      if (!(n >= 1 && n <= 8)) n = item && item.meta ? item.meta.orientation : 0;
+      if (n >= 1 && n <= 8) val = `${n} · ${ORIENT_LABELS[n] || t("方向")}`;
+    }
+    return val;
+  }
+
+  function exifFileGroupHtml(item) {
+    const meta = item.meta;
+    const rows = [];
+    const add = (label, value) => { if (value !== "" && value != null) rows.push(`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`); };
+    add(t("文件名"), item.name);
+    add(t("路径"), item.dirRel.length ? item.dirRel.join(" / ") : (state.importMode ? t("导入文件") : t("根目录")));
+    add(t("输入格式"), fmtLabel(meta.format));
+    add(t("原始尺寸"), `${meta.width} × ${meta.height} px（${(meta.pixels / 1e6).toFixed(2)} MP）`);
+    add(t("文件大小"), formatBytes(item.size));
+    add(t("EXIF 方向"), `${meta.orientation || 1} · ${ORIENT_LABELS[meta.orientation || 1] || t("正常")}`);
+    const pred = computeDims(meta.width, meta.height, settings);
+    const predFmt = resolveOutFormat(meta.format, settings.format);
+    add(t("输出规则"), `${pred.w} × ${pred.h} px · ${fmtLabel(predFmt)}`);
+    if (item.status === "done" && item.result) {
+      add(t("输出文件"), item.result.name);
+      add(t("输出尺寸"), `${item.result.meta.width_out} × ${item.result.meta.height_out} px`);
+      add(t("输出大小"), formatBytes(item.result.sizeOut));
+      const eng = item.result.meta.engine === "native" ? t("浏览器原生") : "WASM Lanczos3";
+      add(t("处理引擎"), `${eng}${item.result.meta.fallback ? t("（原生失败已回退）") : ""}${item.result.elapsedMs ? ` · ${Math.round(item.result.elapsedMs)} ms` : ""}`);
+    } else if (item.status === "failed") {
+      add(t("处理结果"), `失败：${item.error || t("处理失败")}`);
+    }
+    return `<div class="exif-group file-groupt("><h4>文件信息</h4><dl class=")exif-list">${rows.join("")}</dl></div>`;
+  }
+
+  function renderExifPanel(item) {
+    if (!ui.exifBody) return;
+    if (exifRenderItemId !== (item ? item.id : null)) {
+      exifRenderItemId = item ? item.id : null;
+      exifCollapsed = false;
+    }
+    if (!item || !item.meta) {
+      ui.exifBody.innerHTML = `<p class="exif-empty">${item && item.status === "error" ? t("无法读取此文件的元数据") : t("点选任意图片查看完整 EXIF 元数据")}</p>`;
+      ui.exifToggle.hidden = true;
+      ui.exifNote.textContent = "";
+      return;
+    }
+    const parts = [exifFileGroupHtml(item)];
+    const ex = item.exif;
+    let hasFields = false;
+    let skippedMaker = false;
+    if (!ex || ex.state === "loading") {
+      parts.push(`<div class="exif-loading"><i class="spinner"></i>${t("正在读取 EXIF 元数据…")}</div>`);
+      ui.exifNote.textContent = t("正在本机解析 EXIF，不会上传图片。");
+    } else if (ex.state === "error") {
+      parts.push(`<div class="exif-error">${t("读取 EXIF 失败：{err}", { err: esc(ex.error || t("未知错误")) })}</div>`);
+      ui.exifNote.textContent = t("输出文件仍会剥离全部元数据。");
+    } else {
+      const data = ex.data || {};
+      skippedMaker = !!data.skippedMakerNote;
+      const fields = Array.isArray(data.fields) ? data.fields : [];
+      hasFields = fields.length > 0;
+      if (!data.ok) {
+        parts.push(`<div class="exif-error">${t("读取 EXIF 失败：{err}", { err: esc(data.error || t("未知错误")) })}</div>`);
+      } else if (!data.present || !fields.length) {
+        parts.push(`<div class="exif-empty exif-meta">${t("未发现可读取的 EXIF 元数据（PNG / WebP 或该文件不含 EXIF）。")}</div>`);
+      } else {
+        const buckets = new Map(EXIF_GROUP_DEFS.map((g) => [g.key, []]));
+        for (const f of fields) {
+          if (!f || typeof f !== "object") continue;
+          const val = exifValueText(item, f);
+          if (!val) continue;
+          const key = exifGroupKey(f);
+          buckets.get(key).push({ f, val });
+        }
+        for (const def of EXIF_GROUP_DEFS) {
+          const rows = buckets.get(def.key);
+          if (!rows || !rows.length) continue;
+          const html = rows.map(({ f, val }) => {
+            const id = Number(f.id);
+            const rawTag = String(f.tag || "");
+            const label = TAG_LABELS[id] || (/^Tag\(/.test(rawTag) ? t("标签 #{id}", { id }) : rawTag) || t("标签 #{id}", { id });
+            return `<div class="exif-row"><dt title="${esc(rawTag)}（#${id}）">${esc(label)}</dt><dd>${esc(val)}</dd></div>`;
+          }).join("");
+          parts.push(`<div class="exif-group is-exif" data-group="${def.key}"><h4>${esc(def.title)}<span>${rows.length}</span></h4><dl class="exif-list">${html}</dl></div>`);
+        }
+      }
+      if (hasFields) {
+        ui.exifNote.textContent = `共 ${fields.length} 项 EXIF 字段。输出文件始终剥离 EXIF / GPS 等全部元数据，不会保留以上信息。${skippedMaker ? t(" MakerNote 已跳过。") : ""}`;
+      } else {
+        ui.exifNote.textContent = `未发现 EXIF 字段。输出文件仍会剥离全部元数据。${skippedMaker ? t(" MakerNote 已跳过。") : ""}`;
+      }
+    }
+    if (ex && ex.state === "loading") hasFields = false;
+    ui.exifToggle.hidden = !hasFields;
+    ui.exifToggle.textContent = exifCollapsed ? t("展开") : t("收起");
+    ui.exifBody.classList.toggle("is-collapsed", exifCollapsed);
+    ui.exifBody.innerHTML = parts.join("");
+  }
+
+  function exifCacheKey(item) {
+    const m = item.meta || {};
+    return `${EXIF_CACHE_VERSION}|${cacheFolderKey(item)}|${item.relPath}|${item.size || 0}|${itemMtime(item)}|${m.width || 0}x${m.height || 0}`;
+  }
+
+  async function ensureExif(item) {
+    if (!item || !item.meta) { renderExifPanel(item); return; }
+    if (item.exif && (item.exif.state === "loading" || item.exif.state === "done" || item.exif.state === "error")) {
+      renderExifPanel(item);
+      return;
+    }
+    item.exif = { state: "loading" };
+    renderExifPanel(item);
+    const key = exifCacheKey(item);
+    try {
+      const cached = await idbGet("exif", key);
+      if (cached && cached.data) {
+        item.exif = { state: "done", data: cached.data };
+        state.exifHits++;
+        const now = Date.now();
+        if (now - (Number(cached.lastUsed) || 0) > CACHE_TOUCH_INTERVAL_MS) {
+          idbPut("exif", { ...cached, lastUsed: now }, key).catch(() => {});
+        }
+        if (state.activeId === item.id) renderExifPanel(item);
+        if (lb.open && lb.itemId === item.id) refreshLightboxMeta();
+        return;
+      }
+      const file = item.file || await item.fileHandle.getFile();
+      item.file = file;
+      const len = Math.min(file.size || EXIF_BYTES, EXIF_BYTES);
+      const head = await file.slice(0, len).arrayBuffer();
+      let data;
+      if (!head.byteLength) {
+        data = { ok: true, present: false, fields: [], skippedMakerNote: false, reason: t("空文件") };
+      } else {
+        const reply = await workerClient.request("exif", { bytes: head }, [head]);
+        data = reply.meta;
+        if (!data || typeof data !== "object") throw new Error(t("EXIF 返回为空"));
+        if (!data.ok) throw new Error(data.error || t("EXIF 解析失败"));
+      }
+      item.exif = { state: "done", data };
+      idbPut("exif", { key, data, lastUsed: Date.now() }, key);
+    } catch (err) {
+      item.exif = { state: "error", error: friendlyError(err) };
+    }
+    if (state.activeId === item.id) renderExifPanel(item);
+    if (lb.open && lb.itemId === item.id) refreshLightboxMeta();
+  }
+
+  // ------------------------------------------------------------- processing
+  let wakeRun = null;
+  let wakePixelsGlobal = null;
+
+  function nowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+
+  function requestCancel() {
+    if (state.status !== "processing" || state.cancelRequested) return;
+    state.cancelRequested = true;
+    ui.progressLabel.textContent = t("正在停止（当前图片完成后停止）…");
+    ui.cancelBtn.disabled = true;
+    ui.cancelBtnMain.disabled = true;
+    ui.startLabel.textContent = t("正在停止…");
+    if (wakeRun) { try { wakeRun(); } catch (_) { /* ignore */ } }
+    if (wakePixelsGlobal) { try { wakePixelsGlobal(); } catch (_) { /* ignore */ } }
+  }
+
+  async function pickUniqueName(dir, base, ext) {
+    for (let i = 0; i < 10000; i++) {
+      const name = i === 0 ? `${base}.${ext}` : `${base}_${i}.${ext}`;
+      let exists = false;
+      try {
+        await dir.getFileHandle(name);
+        exists = true;
+      } catch (err) {
+        if (err && err.name === "NotFoundError") return name;
+        if (err && (err.name === "TypeMismatchError" || err.name === "InvalidModificationError")) exists = true;
+        else throw err;
+      }
+      if (!exists) return name;
+    }
+    throw new Error(t("无法找到可用的输出文件名"));
+  }
+
+  function outputLocationText(s, subName) {
+    return s.outputMode === "subfolder"
+      ? t("子文件夹 <b>{name}/</b>", { name: esc(subName) })
+      : t("原文件夹（同名自动追加序号）");
+  }
+
+  async function startProcessing() {
+    if (isBusy()) return;
+    const importMode = !!state.importMode;
+    if (!importMode && !state.dirHandle) return;
+    const validation = validateSettings();
+    if (validation) { toast(validation, "error"); return; }
+    const targets = state.items.filter((i) => i.selectable && i.selected);
+    if (!targets.length) { toast(t("请先勾选至少一张图片"), "error"); return; }
+
+    // Lock the UI synchronously so a double click cannot start two runs, then
+    // make the permission prompt the very first await inside the click gesture.
+    state.status = "starting";
+    renderSettings();
+
+    if (!importMode) {
+      let permitted = false;
+      try {
+        permitted = await ensureWritePermission(state.dirHandle);
+      } catch (err) {
+        state.status = "ready";
+        renderSettings();
+        toast(t("无法获取写入权限：{err}", { err: friendlyError(err) }), "error", 5200);
+        return;
+      }
+      if (!permitted) {
+        state.status = "ready";
+        renderSettings();
+        toast(t("没有写入权限，无法输出文件。请在浏览器弹窗中允许编辑文件后重试。"), "error", 5600);
+        return;
+      }
+    }
+
+    const runSettings = { ...settings };
+    const options = buildWorkerOptions(runSettings);
+    const suffix = sanitizeSuffix(runSettings.suffix);
+    const subMode = !importMode && runSettings.outputMode === "subfolder";
+    const subName = subMode ? sanitizeSubfolder(runSettings.subfolder) : "";
+
+    state.status = "processing";
+    state.cancelRequested = false;
+    ui.summaryBanner.hidden = true;
+    for (const it of targets) {
+      it.status = "idle";
+      it.error = null;
+      it.result = null;
+      it.resultBlob = null;
+      it.engineHintText = "";
+    }
+    renderSettings();
+    // Patch the existing cards/rows instead of rebuilding the whole wall just
+    // to reset a few status badges.
+    if (settings.view === "list") {
+      for (const it of targets) updateRow(it);
+    } else {
+      for (const it of targets) patchCard(it);
+    }
+    setRunProgress(importMode ? t("准备处理…") : t("准备写入…"), `0 / ${targets.length}`, targets[0].name, 0);
+
+    let subRoot = null;
+    if (subMode) {
+      try {
+        subRoot = await state.dirHandle.getDirectoryHandle(subName, { create: true });
+      } catch (err) {
+        state.status = "ready";
+        hideProgress();
+        renderSettings();
+        toast(t("无法创建子文件夹：{err}", { err: friendlyError(err) }), "error", 5200);
+        return;
+      }
+    }
+    const dirCache = new Map();
+    if (subRoot) dirCache.set("", subRoot);
+    const resolveSubDir = async (relParts) => {
+      const key = relParts.join("/");
+      if (dirCache.has(key)) return dirCache.get(key);
+      const parent = await resolveSubDir(relParts.slice(0, -1));
+      const dir = await parent.getDirectoryHandle(relParts[relParts.length - 1], { create: true });
+      dirCache.set(key, dir);
+      return dir;
+    };
+
+    // Import mode has no real directory to collide against, so names are made
+    // unique inside the batch instead.
+    const usedNames = new Set();
+    const uniqueNameInBatch = (base, ext) => {
+      let name = `${base}.${ext}`;
+      let n = 1;
+      while (usedNames.has(name.toLowerCase())) {
+        name = `${base}_${n}.${ext}`;
+        n++;
+      }
+      usedNames.add(name.toLowerCase());
+      return name;
+    };
+
+    const total = targets.length;
+    const outcomes = new Array(total).fill(null);
+    const started = new Set();
+    let nextIdx = 0;
+    const waiters = [];
+    // Broadcast: with a single waiter slot, a completion arriving while the
+    // main loop is busy writing a file could be lost forever.
+    const wake = () => {
+      const pending = waiters.splice(0);
+      for (const resolve of pending) resolve();
+    };
+    wakeRun = wake;
+
+    // Cap decoded pixels in flight: four simultaneous 100 MP images can reach
+    // several GB. Huge images are effectively serialized by this budget.
+    let inflightPixels = 0;
+    const pixelWaiters = [];
+    const wakePixels = () => {
+      const waiting = pixelWaiters.splice(0);
+      for (const resolve of waiting) resolve();
+    };
+    wakePixelsGlobal = wakePixels;
+
+    // Workers decode/encode in parallel; the main loop below commits results in
+    // item order so naming (_1, _2 …) and progress stay deterministic.
+    const runWorker = async () => {
+      for (;;) {
+        if (state.cancelRequested) return;
+        const idx = nextIdx++;
+        if (idx >= total) return;
+        const item = targets[idx];
+        started.add(idx);
+        let acquired = false;
+        let px = 0;
+        let outcome = null;
+        try {
+          const meta = item.meta;
+          // Budget on OUTPUT pixels: a 36 MP source resized to a 1920 edge is
+          // only ~2 MP. Budgeting on source pixels accidentally serialised
+          // every real photo in the user's directory.
+          const pred = computeDims(meta.width, meta.height, runSettings);
+          px = Math.max(0, pred.w * pred.h);
+          while (inflightPixels > 0 && inflightPixels + px > INFLIGHT_PIXEL_BUDGET && !state.cancelRequested) {
+            await new Promise((resolve) => { pixelWaiters.push(resolve); });
+          }
+          if (state.cancelRequested) return;
+          inflightPixels += px;
+          acquired = true;
+          const outFmt = resolveOutFormat(meta.format, runSettings.format);
+          const useNative = canUseNative(item, outFmt, runSettings);
+          item.status = "working";
+          item.error = null;
+          item.result = null;
+          item.resultBlob = null;
+          item.engineHintText = useNative ? t("原生引擎处理中…") : t("WASM Lanczos3 处理中…");
+          updateRow(item);
+          const t0 = nowMs();
+          const file = item.file || await item.fileHandle.getFile();
+          item.file = file;
+          let reply;
+          if (useNative) {
+            const native = {
+              format_in: meta.format,
+              format_out: outFmt,
+              width_in: meta.width,
+              height_in: meta.height,
+              width_out: pred.w,
+              height_out: pred.h,
+              orientation: meta.orientation || 1,
+              resized: pred.w !== meta.width || pred.h !== meta.height,
+              quality: runSettings.quality,
+              background: hexToRgb(runSettings.background),
+            };
+            reply = await workerClient.request("process", { file, options, native });
+          } else {
+            reply = await workerClient.request("process", { file, options });
+          }
+          const rmeta = reply.meta;
+          if (!rmeta || !rmeta.ok) throw new Error((rmeta && rmeta.error) || t("处理失败"));
+          const outBytes = reply.bytes;
+          if (!(outBytes instanceof ArrayBuffer)) throw new Error(t("处理结果为空"));
+          outcome = { ok: true, bytes: outBytes, meta: rmeta, elapsedMs: nowMs() - t0 };
+        } catch (err) {
+          outcome = { ok: false, error: friendlyError(err) };
+        } finally {
+          // Never leave other workers waiting on a pixel slot that this
+          // iteration took. This was the "everything stuck at 处理中" bug.
+          if (acquired) {
+            inflightPixels = Math.max(0, inflightPixels - px);
+            acquired = false;
+          }
+          wakePixels();
+        }
+        outcomes[idx] = outcome;
+        wake();
+      }
+    };
+
+    const workerCount = Math.max(1, Math.min(desiredPoolSize(), total));
+    const workers = Array.from({ length: workerCount }, () => runWorker());
+
+    let ok = 0, failed = 0, processed = 0, cancelled = false;
+    let fatalRunError = null;
+    try {
+    for (let i = 0; i < total; i++) {
+      const item = targets[i];
+      while (!outcomes[i]) {
+        if (state.cancelRequested && !started.has(i)) { cancelled = true; break; }
+        await new Promise((resolve) => { waiters.push(resolve); });
+      }
+      if (cancelled) break;
+      const outcome = outcomes[i];
+      if (outcome.ok) {
+        try {
+          const ext = formatExt(outcome.meta.format_out);
+          const base = baseName(item.name) + suffix;
+          if (importMode) {
+            const outName = uniqueNameInBatch(base, ext);
+            const blob = new Blob([outcome.bytes], { type: MIME_OUT[outcome.meta.format_out] || "application/octet-stream" });
+            item.resultBlob = blob;
+            item.result = {
+              name: outName,
+              dirRel: [],
+              sizeOut: outcome.bytes.byteLength,
+              meta: outcome.meta,
+              blob,
+              elapsedMs: outcome.elapsedMs,
+            };
+          } else {
+            const outDir = subMode ? await resolveSubDir(item.dirRel) : item.dirHandle;
+            const outName = await pickUniqueName(outDir, base, ext);
+            const outHandle = await outDir.getFileHandle(outName, { create: true });
+            const writable = await outHandle.createWritable();
+            try {
+              await writable.write(new Uint8Array(outcome.bytes));
+              await writable.close();
+            } catch (writeErr) {
+              try { await writable.abort(); } catch (_) { /* ignore */ }
+              throw writeErr;
+            }
+            item.result = {
+              name: outName,
+              dirRel: subMode ? [...item.dirRel] : [],
+              sizeOut: outcome.bytes.byteLength,
+              meta: outcome.meta,
+              elapsedMs: outcome.elapsedMs,
+              fileHandle: outHandle,
+            };
+          }
+          item.status = "done";
+          ok++;
+        } catch (err) {
+          item.status = "failed";
+          item.error = friendlyError(err);
+          item.result = null;
+          item.resultBlob = null;
+          failed++;
+        }
+      } else {
+        item.status = "failed";
+        item.error = outcome.error || t("处理失败");
+        item.result = null;
+        item.resultBlob = null;
+        failed++;
+      }
+      item.engineHintText = "";
+      processed++;
+      updateRow(item);
+      if (state.activeId === item.id) renderPreviewInfo(item);
+      if (lb.open && lb.itemId === item.id) refreshLightboxMeta();
+      setRunProgress(
+        state.cancelRequested ? t("正在停止…") : t("正在处理图片…"),
+        `${processed} / ${total}`,
+        item.name,
+        (processed / total) * 100
+      );
+    }
+    } catch (err) {
+      // Without this guard a single unexpected error after the first file left
+      // state.status = "processing" forever while workers kept marking the
+      // remaining items "working" — the reported permanent stall.
+      fatalRunError = err;
+      state.cancelRequested = true;
+      cancelled = true;
+      wake();
+    }
+    if (fatalRunError) {
+      await Promise.all(workers).catch(() => { /* ignore secondary errors */ });
+      for (const it of targets) {
+        if (it.status === "working" && !it.result) {
+          it.status = "failed";
+          it.error = t("处理已中断");
+          it.engineHintText = "";
+          updateRow(it);
+        }
+      }
+      wakeRun = null;
+      wakePixelsGlobal = null;
+      wakePixels();
+      state.status = "ready";
+      state.cancelRequested = false;
+      hideProgress();
+      renderSettings();
+      refreshStats();
+      toast(t("处理中断：{err}", { err: friendlyError(fatalRunError) }), "error", 6000);
+      return;
+    }
+    if (state.cancelRequested && processed < total) cancelled = true;
+    await Promise.all(workers).catch(() => { /* workers only reject on unexpected errors */ });
+    wakeRun = null;
+    wakePixelsGlobal = null;
+    wakePixels();
+
+    const skipped = total - processed;
+    state.status = "ready";
+    state.cancelRequested = false;
+    hideProgress();
+    ui.fileRows.classList.add("no-row-anim");
+    ui.thumbGrid.classList.add("no-row-anim");
+    renderSettings();
+    refreshStats();
+    if (state.activeId != null) renderPreviewInfo(itemById(state.activeId));
+    if (lb.open) refreshLightboxMeta();
+
+    let stamp, text, opts = {};
+    if (importMode) {
+      const tail = ok > 0 ? t("点击「下载 ZIP」保存到本机，或使用系统分享。") : "";
+      if (cancelled) {
+        stamp = t("已停止");
+        text = `已停止：成功 <b>${ok}</b> 张，失败 <b>${failed}</b> 张，跳过 <b>${skipped}</b> 张。${ok > 0 ? t("已处理的结果仍可导出。") : ""}`;
+      } else if (failed > 0) {
+        stamp = ok > 0 ? t("部分完成") : t("处理失败");
+        text = t("成功 <b>{ok}</b> 张，失败 <b>{failed}</b> 张。{tail}", { ok, failed, tail });
+      } else {
+        stamp = t("完成");
+        text = t("成功处理 <b>{ok}</b> 张图片。{tail}", { ok, tail });
+      }
+      opts = { actions: true };
+    } else {
+      const where = outputLocationText(runSettings, subName);
+      if (cancelled) {
+        stamp = t("已停止");
+        text = t("已停止：成功 <b>{ok}</b> 张，失败 <b>{failed}</b> 张，跳过 <b>{skipped}</b> 张。已完成的文件保留在{where}。", { ok, failed, skipped, where });
+      } else if (failed > 0) {
+        stamp = ok > 0 ? t("部分完成") : t("处理失败");
+        text = t("成功 <b>{ok}</b> 张，失败 <b>{failed}</b> 张。输出位置：{where}。", { ok, failed, where });
+      } else {
+        stamp = t("完成");
+        text = t("成功处理 <b>{ok}</b> 张图片，已写入{where}。", { ok, where });
+      }
+    }
+    showSummary(stamp, text, opts);
+    updateSummaryActions();
+    if (failed > 0 || cancelled) toast(t("处理结束：成功 {ok} 张，失败 {failed} 张{extra}", { ok, failed, extra: cancelled ? t("，跳过 {n} 张", { n: skipped }) : "" }), failed > 0 ? "error" : "info", 5200);
+    else toast(importMode ? t("全部完成：{ok} 张图片已生成，可下载或分享", { ok }) : t("全部完成：{ok} 张图片已保存", { ok }), "success", 3600);
+  }
+
+  // ------------------------------------------------------------ ZIP export
+  const ZIP_CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32(u8) {
+    let c = 0xffffffff;
+    for (let i = 0; i < u8.length; i++) c = ZIP_CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function zipDosStamp(d) {
+    const year = Math.max(1980, d.getFullYear());
+    const time = ((d.getHours() & 31) << 11) | ((d.getMinutes() & 63) << 5) | ((d.getSeconds() >> 1) & 31);
+    const date = (((year - 1980) & 127) << 9) | (((d.getMonth() + 1) & 15) << 5) | (d.getDate() & 31);
+    return { time, date };
+  }
+
+  // Minimal store-only ZIP writer (UTF-8 names); images are already compressed,
+  // so skipping deflate keeps this dependency-free and fast.
+  async function buildZipBlob(items) {
+    const enc = new TextEncoder();
+    const stamp = zipDosStamp(new Date());
+    const entries = [];
+    const parts = [];
+    const used = new Set();
+    let off = 0;
+    // Assemble from Blob parts instead of one contiguous Uint8Array: a 500 MB
+    // export no longer needs a second 500 MB allocation for the final buffer.
+    for (const item of items) {
+      if (!item || !item.result || !item.result.blob) continue;
+      const base = (item.result.dirRel && item.result.dirRel.length ? item.result.dirRel.join("/") + "/" : "") + item.result.name;
+      let name = base;
+      let n = 1;
+      while (used.has(name.toLowerCase())) {
+        const dot = base.lastIndexOf(".");
+        name = dot > 0 ? `${base.slice(0, dot)}_${n}${base.slice(dot)}` : `${base}_${n}`;
+        n++;
+      }
+      used.add(name.toLowerCase());
+      const nameBytes = enc.encode(name);
+      const data = new Uint8Array(await item.result.blob.arrayBuffer());
+      const size = data.length;
+      const crc = crc32(data);
+      const local = new Uint8Array(30);
+      const lv = new DataView(local.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true);
+      lv.setUint16(10, stamp.time, true);
+      lv.setUint16(12, stamp.date, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      parts.push(local, nameBytes, item.result.blob);
+      entries.push({ nameBytes, size, crc, offset: off });
+      off += 30 + nameBytes.length + size;
+    }
+    const centralStart = off;
+    for (const e of entries) {
+      const central = new Uint8Array(46);
+      const cv = new DataView(central.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, stamp.time, true);
+      cv.setUint16(14, stamp.date, true);
+      cv.setUint32(16, e.crc, true);
+      cv.setUint32(20, e.size, true);
+      cv.setUint32(24, e.size, true);
+      cv.setUint16(28, e.nameBytes.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, e.offset, true);
+      parts.push(central, e.nameBytes);
+      off += 46 + e.nameBytes.length;
+    }
+    const end = new Uint8Array(22);
+    const ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, entries.length, true);
+    ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, off - centralStart, true);
+    ev.setUint32(16, centralStart, true);
+    ev.setUint16(20, 0, true);
+    parts.push(end);
+    return new Blob(parts, { type: "application/zip" });
+  }
+
+  function zipFileName() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `imgresizer-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.zip`;
+  }
+
+  function triggerDownload(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }, 30000);
+  }
+
+  let zipBusy = false;
+
+  function updateSummaryActions() {
+    const n = exportableDoneCount();
+    if (ui.exportZipBtn) {
+      ui.exportZipBtn.disabled = zipBusy || !n;
+      ui.exportZipBtn.textContent = zipBusy ? t("打包中…") : t("下载 ZIP");
+    }
+    if (ui.shareZipBtn) ui.shareZipBtn.disabled = zipBusy || !n;
+  }
+
+  async function exportZip() {
+    if (zipBusy) return;
+    const done = state.items.filter((i) => i.status === "done" && i.result && i.result.blob);
+    if (!done.length) { toast(t("还没有可导出的处理结果"), "error", 2800); return; }
+    zipBusy = true;
+    updateSummaryActions();
+    try {
+      const blob = await buildZipBlob(done);
+      triggerDownload(blob, zipFileName());
+      toast(t("已导出 ZIP：{n} 张图片", { n: done.length }), "success", 3200);
+    } catch (err) {
+      toast(t("导出失败：{err}", { err: friendlyError(err) }), "error", 4200);
+    } finally {
+      zipBusy = false;
+      updateSummaryActions();
+    }
+  }
+
+  async function shareZip() {
+    if (zipBusy) return;
+    const done = state.items.filter((i) => i.status === "done" && i.result && i.result.blob);
+    if (!done.length) { toast(t("还没有可导出的处理结果"), "error", 2800); return; }
+    if (typeof navigator.share !== "function" || typeof File !== "function") {
+      toast(t("当前环境不支持文件分享，请改用「下载 ZIP」"), "info", 3600);
+      return;
+    }
+    zipBusy = true;
+    updateSummaryActions();
+    try {
+      const blob = await buildZipBlob(done);
+      const file = new File([blob], zipFileName(), { type: "application/zip" });
+      if (typeof navigator.canShare === "function" && !navigator.canShare({ files: [file] })) {
+        toast(t("当前环境不支持分享 ZIP 文件，请改用「下载 ZIP」"), "info", 3600);
+        return;
+      }
+      await navigator.share({ files: [file], title: t("ImgResizer 导出") });
+      toast(t("已调起系统分享"), "success", 2600);
+    } catch (err) {
+      if (!err || err.name !== "AbortError") toast(t("分享失败：{err}", { err: friendlyError(err) }), "error", 4200);
+    } finally {
+      zipBusy = false;
+      updateSummaryActions();
+    }
+  }
+
+  // -------------------------------------------------------------- lightbox
+  const LB_MIN_SCALE = 0.04;
+  const LB_MAX_SCALE = 16;
+
+  // -------------------------------------------------------- WebGPU lightbox
+  // Display-only renderer. No editing: the shader just samples one texture
+  // into a transformed rectangle. Everything else (decode, cache, animation)
+  // is orchestrated here so a missing GPU falls back to the original <img>.
+  const gpuLb = (() => {
+    let enabled = false;
+    let failed = false;
+    let initPromise = null;
+    let device = null;
+    let context = null;
+    let pipeline = null;
+    let uniformBuffer = null;
+    let vertexBuffer = null;
+    let bindLayout = null;
+    let sampler = null;
+    let maxTex = 8192;
+    let viewW = 1, viewH = 1, dpr = 1;
+    let onLost = null;
+    const cache = new Map();
+    // A single 36 MP photo is ~144 MB as RGBA8; keep enough budget for one
+    // full-resolution texture plus the small preview/thumbnail textures.
+    const CACHE_BUDGET = 320 * 1024 * 1024;
+    let cacheBytes = 0;
+    let activeKey = null;
+
+    const SHADER = `
+struct Params { rect: vec4f, alpha: f32, pad0: f32, pad1: f32, pad2: f32, };
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var picSampler: sampler;
+@group(0) @binding(2) var picTexture: texture_2d<f32>;
+struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, };
+@vertex fn vertexMain(@location(0) pos: vec2f) -> VertexOut {
+  var out: VertexOut;
+  out.position = vec4f(
+    mix(params.rect.x, params.rect.z, pos.x),
+    mix(params.rect.y, params.rect.w, pos.y), 0.0, 1.0);
+  out.uv = vec2f(pos.x, pos.y);
+  return out;
+}
+@fragment fn fragmentMain(in: VertexOut) -> @location(0) vec4f {
+  let c = textureSample(picTexture, picSampler, in.uv);
+  let a = c.a * params.alpha;
+  return vec4f(c.rgb * a, a);
+}`;
+
+    function disable() {
+      enabled = false;
+      failed = true;
+      clear();
+      try { ui.lbCanvas.hidden = true; ui.lbCanvas.classList.remove("is-visible"); } catch (_) { /* ignore */ }
+      if (onLost) { const cb = onLost; onLost = null; try { cb(); } catch (_) { /* ignore */ } }
+    }
+
+    async function init() {
+      if (enabled) return true;
+      if (failed) return false;
+      if (initPromise) return initPromise;
+      initPromise = (async () => {
+        if (typeof navigator === "undefined" || !navigator.gpu) return false;
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) return false;
+        device = await adapter.requestDevice();
+        maxTex = Math.max(2048, Math.min(8192, Number(adapter.limits.maxTextureDimension2D) || 8192));
+        context = ui.lbCanvas.getContext("webgpu");
+        if (!context) return false;
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        context.configure({ device, format, alphaMode: "premultiplied" });
+        const module = device.createShaderModule({ code: SHADER });
+        bindLayout = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+          ],
+        });
+        pipeline = device.createRenderPipeline({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bindLayout] }),
+          vertex: {
+            module,
+            entryPoint: "vertexMain",
+            buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] }],
+          },
+          fragment: {
+            module,
+            entryPoint: "fragmentMain",
+            targets: [{
+              format,
+              blend: {
+                color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+              },
+            }],
+          },
+          primitive: { topology: "triangle-list" },
+        });
+        uniformBuffer = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        vertexBuffer = device.createBuffer({ size: 48, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+        new Float32Array(vertexBuffer.getMappedRange()).set([
+          0, 0, 1, 0, 0, 1,
+          0, 1, 1, 0, 1, 1,
+        ]);
+        vertexBuffer.unmap();
+        sampler = device.createSampler({
+          magFilter: "linear", minFilter: "linear", mipmapFilter: "linear",
+          addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge",
+        });
+        device.lost.then(() => { if (enabled || device) disable(); });
+        enabled = true;
+        return true;
+      })().catch(() => {
+        failed = true;
+        enabled = false;
+        return false;
+      });
+      return initPromise;
+    }
+
+    function setLostHandler(cb) { onLost = cb; }
+
+    function resize(vw, vh, ratio) {
+      if (!enabled) return;
+      dpr = Math.max(1, Math.min(2, Number(ratio) || 1));
+      viewW = Math.max(1, Math.round(vw * dpr));
+      viewH = Math.max(1, Math.round(vh * dpr));
+      if (ui.lbCanvas.width !== viewW) ui.lbCanvas.width = viewW;
+      if (ui.lbCanvas.height !== viewH) ui.lbCanvas.height = viewH;
+    }
+
+    function clear() {
+      for (const e of cache.values()) { try { e.texture.destroy(); } catch (_) { /* ignore */ } }
+      cache.clear();
+      cacheBytes = 0;
+      activeKey = null;
+    }
+
+    function evict(keepKey) {
+      while (cacheBytes > CACHE_BUDGET && cache.size > 1) {
+        let oldest = null;
+        for (const e of cache.values()) {
+          if (e.key === keepKey || e.key === activeKey) continue;
+          if (!oldest || e.lastUsed < oldest.lastUsed) oldest = e;
+        }
+        if (!oldest) break;
+        try { oldest.texture.destroy(); } catch (_) { /* ignore */ }
+        cacheBytes = Math.max(0, cacheBytes - oldest.bytes);
+        cache.delete(oldest.key);
+      }
+    }
+
+    function get(key) {
+      const e = cache.get(key);
+      if (e) e.lastUsed = Date.now();
+      return e || null;
+    }
+
+    function put(key, source, w, h) {
+      if (!enabled || !device || w > maxTex || h > maxTex) return null;
+      const old = cache.get(key);
+      if (old) {
+        try { old.texture.destroy(); } catch (_) { /* ignore */ }
+        cacheBytes = Math.max(0, cacheBytes - old.bytes);
+        cache.delete(key);
+      }
+      let texture;
+      try {
+        texture = device.createTexture({
+          size: [w, h, 1],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        device.queue.copyExternalImageToTexture({ source }, { texture }, [w, h]);
+      } catch (_) {
+        if (texture) { try { texture.destroy(); } catch (_2) { /* ignore */ } }
+        return null;
+      }
+      const entry = {
+        key, texture, w, h, bytes: w * h * 4, lastUsed: Date.now(),
+        bindGroup: device.createBindGroup({
+          layout: bindLayout,
+          entries: [
+            { binding: 0, resource: { buffer: uniformBuffer } },
+            { binding: 1, resource: sampler },
+            { binding: 2, resource: texture.createView() },
+          ],
+        }),
+      };
+      cache.set(key, entry);
+      cacheBytes += entry.bytes;
+      evict(key);
+      return entry;
+    }
+
+    function blank() {
+      if (!enabled || !context) return;
+      try {
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: context.getCurrentTexture().createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store",
+          }],
+        });
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+      } catch (_) { /* device lost is handled by the lost handler */ }
+    }
+
+    function render(entry, rect, alpha) {
+      if (!enabled || !context) return;
+      if (!entry) { blank(); return; }
+      activeKey = entry.key;
+      try {
+        device.queue.writeBuffer(uniformBuffer, 0,
+          new Float32Array([rect[0], rect[1], rect[2], rect[3], alpha, 0, 0, 0]));
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: context.getCurrentTexture().createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store",
+          }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, entry.bindGroup);
+        pass.setVertexBuffer(0, vertexBuffer);
+        pass.draw(6);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+      } catch (_) { /* next frame or device.lost will recover */ }
+    }
+
+    function show() {
+      ui.lbCanvas.hidden = false;
+      ui.lbCanvas.classList.add("is-visible");
+    }
+    function hide() {
+      ui.lbCanvas.hidden = true;
+      ui.lbCanvas.classList.remove("is-visible");
+      blank();
+    }
+
+    return {
+      init, isEnabled() { return enabled; }, maxTex() { return maxTex; },
+      setLostHandler, resize, get, put, blank, render, show, hide, clear,
+      get cacheSize() { return cache.size; },
+    };
+  })();
+
+  function lightboxItem() {
+    return lb.itemId != null ? itemById(lb.itemId) : null;
+  }
+
+  function lightboxItems() {
+    return state.items.filter((i) => i.meta && i.status !== "error");
+  }
+
+  function lightboxHasOutput(item) {
+    return !!(item && item.status === "done" && item.result && (item.resultBlob || item.result.fileHandle));
+  }
+
+  function lightboxDims(item, src) {
+    if (src === "out" && item.result && item.result.meta) {
+      return {
+        w: Math.max(1, item.result.meta.width_out || 1),
+        h: Math.max(1, item.result.meta.height_out || 1),
+      };
+    }
+    const m = item.meta || {};
+    return { w: Math.max(1, m.width || 1), h: Math.max(1, m.height || 1) };
+  }
+
+  function lbReducedMotion() {
+    return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function lbHasImage() {
+    if (!lb.open || !lb.hasImage) return false;
+    return gpuLb.isEnabled() ? !!lb.gpuTexture : !ui.lbImg.hidden;
+  }
+
+  // Shared geometry for CSS fallback and the WebGPU quad: image centre in
+  // viewport space, expressed both in CSS pixels and clip coordinates.
+  function lbViewGeometry() {
+    if (!lb.vpW || lb.geoDirty) {
+      const r = ui.lbViewport.getBoundingClientRect();
+      lb.vpLeft = r.left;
+      lb.vpTop = r.top;
+      lb.vpW = Math.max(1, r.width);
+      lb.vpH = Math.max(1, r.height);
+      lb.geoDirty = false;
+    }
+    const rect = { left: lb.vpLeft, top: lb.vpTop, width: lb.vpW, height: lb.vpH };
+    const vw = lb.vpW;
+    const vh = lb.vpH;
+    const s = lb.scale || 1;
+    const w = lb.naturalW * s;
+    const h = lb.naturalH * s;
+    const cx = vw / 2 + lb.x;
+    const cy = vh / 2 + lb.y;
+    return {
+      rect, vw, vh,
+      ndc: [
+        (cx - w / 2) / vw * 2 - 1,
+        1 - (cy - h / 2) / vh * 2,
+        (cx + w / 2) / vw * 2 - 1,
+        1 - (cy + h / 2) / vh * 2,
+      ],
+    };
+  }
+
+  function drawLightbox() {
+    if (!lb.open) return;
+    if (gpuLb.isEnabled()) {
+      const g = lbViewGeometry();
+      gpuLb.resize(g.vw, g.vh, window.devicePixelRatio || 1);
+      gpuLb.render(lb.gpuTexture, g.ndc, lb.alpha);
+    } else {
+      const img = ui.lbImg;
+      img.style.width = `${lb.naturalW}px`;
+      img.style.height = `${lb.naturalH}px`;
+      img.style.transform = `translate(calc(-50% + ${lb.x}px), calc(-50% + ${lb.y}px)) scale(${lb.scale || 1})`;
+      img.style.opacity = String(lb.alpha);
+    }
+    // Labels intentionally track the target, not each interpolated frame.
+  }
+
+  function lbUpdateLabels(scale, mode) {
+    const pct = Math.round((scale || 1) * 100);
+    ui.lbZoomLabel.textContent = mode === "fit" ? t("适应") : `${pct}%`;
+    ui.lbZoomFit.classList.toggle("active", mode === "fit");
+    ui.lbZoom100.classList.toggle("active", mode !== "fit" && Math.abs((scale || 1) - 1) < 0.005);
+    ui.lbViewport.classList.toggle("is-zoomed", mode !== "fit" || (scale || 1) > (lb.fitScale || 1) * 1.02);
+  }
+
+  function applyLightboxTransform() { drawLightbox(); }
+
+  function lbTick(ts) {
+    lb.raf = 0;
+    if (!lb.open) return;
+    if (!lb.lastTs) lb.lastTs = ts;
+    const dt = Math.min(48, Math.max(1, ts - lb.lastTs));
+    lb.lastTs = ts;
+    const k = 1 - Math.exp(-dt / Math.max(24, lb.tau || 90));
+    const ds = lb.tscale - lb.scale;
+    const dx = lb.tx - lb.x;
+    const dy = lb.ty - lb.y;
+    const da = lb.talpha - lb.alpha;
+    if (Math.abs(ds) < 1e-4 && Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05 && Math.abs(da) < 0.002) {
+      lb.scale = lb.tscale; lb.x = lb.tx; lb.y = lb.ty; lb.alpha = lb.talpha;
+      drawLightbox();
+      return;
+    }
+    lb.scale += ds * k;
+    lb.x += dx * k;
+    lb.y += dy * k;
+    lb.alpha += da * k;
+    drawLightbox();
+    lb.raf = requestAnimationFrame(lbTick);
+  }
+
+  function lbStartAnim(tau) {
+    if (tau) lb.tau = tau;
+    if (lbReducedMotion()) {
+      lb.scale = lb.tscale; lb.x = lb.tx; lb.y = lb.ty; lb.alpha = lb.talpha;
+      drawLightbox();
+      return;
+    }
+    if (!lb.raf) { lb.lastTs = 0; lb.raf = requestAnimationFrame(lbTick); }
+  }
+
+  function lbStopAnim() {
+    if (lb.raf) { try { cancelAnimationFrame(lb.raf); } catch (_) { /* ignore */ } }
+    lb.raf = 0;
+  }
+
+  function lbReveal(dir) {
+    lb.zoomMode = "fit";
+    lb.tscale = lb.fitScale;
+    lb.tx = 0; lb.ty = 0; lb.talpha = 1;
+    lb.scale = lb.tscale;
+    if (dir && !lbReducedMotion()) {
+      lb.x = -dir * Math.min(46, (ui.lbViewport.clientWidth || 800) * 0.055);
+      lb.y = 0;
+      lb.alpha = 0.3;
+      lbStartAnim(210);
+    } else {
+      lb.x = 0; lb.y = 0; lb.alpha = 1;
+      drawLightbox();
+    }
+    lbUpdateLabels(lb.tscale, lb.zoomMode);
+  }
+
+  function layoutLightbox(resetView) {
+    if (!lb.open) return;
+    lb.geoDirty = true;
+    const g = lbViewGeometry();
+    const vw = g.vw;
+    const vh = g.vh;
+    if (!lb.naturalW || !lb.naturalH) return;
+    lb.fitScale = Math.min((vw * 0.94) / lb.naturalW, (vh * 0.94) / lb.naturalH, 1);
+    if (!(lb.fitScale > 0)) lb.fitScale = 1;
+    if (resetView) {
+      lb.zoomMode = "fit";
+      lb.x = lb.tx = 0;
+      lb.y = lb.ty = 0;
+    }
+    if (lb.zoomMode === "fit") {
+      lb.tscale = lb.fitScale;
+      lb.x = lb.tx = 0;
+      lb.y = lb.ty = 0;
+    } else if (!(lb.tscale > 0)) {
+      lb.tscale = lb.scale || lb.fitScale;
+    }
+    if (gpuLb.isEnabled()) {
+      if (lb.gpuTexture) lbReveal(lb.loadDir || 0);
+    } else {
+      lb.scale = lb.tscale;
+      if (resetView && !lbReducedMotion()) {
+        lb.alpha = 0.35;
+        lb.talpha = 1;
+        lbStartAnim(200);
+      } else {
+        lb.alpha = lb.talpha = 1;
+      }
+      applyLightboxTransform();
+    }
+    lbUpdateLabels(lb.tscale, lb.zoomMode);
+  }
+
+  // Zoom around (cx, cy) in viewport-centre coordinates. Target values are
+  // animated, so wheel ticks from a high-rate mouse accumulate smoothly.
+  function setLightboxScale(next, cx = 0, cy = 0, mode = "free", tau) {
+    const prev = lb.tscale || lb.scale || 1;
+    const clamped = Math.min(LB_MAX_SCALE, Math.max(LB_MIN_SCALE, next));
+    if (!Number.isFinite(clamped) || clamped <= 0) return;
+    const k = clamped / prev;
+    lb.tx = cx - (cx - lb.tx) * k;
+    lb.ty = cy - (cy - lb.ty) * k;
+    lb.tscale = clamped;
+    lb.zoomMode = mode;
+    // Any explicit zoom by the user wins over late async texture upgrades.
+    lb.viewLocked = true;
+    // Labels follow the target immediately; the image itself eases there.
+    lbUpdateLabels(clamped, mode);
+    lbStartAnim(tau || (mode === "free" ? 85 : 200));
+  }
+
+  function zoomLightboxBy(factor, clientX, clientY) {
+    if (!lb.open) return;
+    const g = lbViewGeometry();
+    const cx = clientX != null ? clientX - (g.rect.left + g.rect.width / 2) : 0;
+    const cy = clientY != null ? clientY - (g.rect.top + g.rect.height / 2) : 0;
+    setLightboxScale((lb.tscale || lb.scale || 1) * factor, cx, cy, "free");
+  }
+
+  function lightboxFit() {
+    if (!lb.open) return;
+    const g = lbViewGeometry();
+    lb.fitScale = Math.min((g.vw * 0.94) / lb.naturalW,
+      (g.vh * 0.94) / lb.naturalH, 1) || 1;
+    setLightboxScale(lb.fitScale, 0, 0, "fit", 210);
+    lb.tx = 0;
+    lb.ty = 0;
+  }
+
+  function lightboxActual() {
+    if (!lb.open) return;
+    setLightboxScale(1, 0, 0, "free", 210);
+    lb.tx = 0;
+    lb.ty = 0;
+    // A preview texture (or no texture yet) zoomed to 100% is not the
+    // original. Do not require lb.gpuTexture here: switching images can put
+    // us in the window before the first texture arrives, and that used to
+    // leave a blurry preview at 100% once it finally showed up.
+    if (gpuLb.isEnabled() && !lb.forceImg && !/\|full$/.test(lb.gpuKey || "")) {
+      toast(t("当前不是全分辨率纹理，100% 改用原图显示"), "info", 2600);
+      lb.forceImg = true;
+      lb.afterLoadActual = true;
+      loadLightboxImage();
+    }
+  }
+
+  function showLightboxPlaceholder(text) {
+    ui.lbImg.hidden = true;
+    try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    lb.gpuTexture = null;
+    lb.hasImage = false;
+    lb.alpha = lb.talpha = 0;
+    lbStopAnim();
+    lbUpdateLabels(lb.tscale || 1, lb.zoomMode || "fit");
+    ui.lbSpinner.hidden = true;
+    ui.lbPlaceholder.hidden = false;
+    ui.lbPlaceholder.textContent = text;
+  }
+
+  function updateLightboxSelectBtn() {
+    if (!ui.lbSelectBtn) return;
+    const item = lightboxItem();
+    if (!item) {
+      ui.lbSelectBtn.disabled = true;
+      return;
+    }
+    const on = !!item.selected;
+    ui.lbSelectBtn.textContent = on ? t("取消勾选") : t("勾选此图");
+    ui.lbSelectBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    ui.lbSelectBtn.disabled = isBusy() || !item.selectable;
+  }
+
+  function refreshLightboxMeta() {
+    if (!lb.open) return;
+    const item = lightboxItem();
+    if (!item) { closeLightbox(); return; }
+
+    const list = lightboxItems();
+    const idx = list.findIndex((i) => i.id === item.id);
+    ui.lbNo.textContent = `${String(idx + 1).padStart(2, "0")} / ${String(list.length).padStart(2, "0")}`;
+    ui.lbName.textContent = item.name;
+
+    const meta = item.meta;
+    const metaParts = [`${meta.width} × ${meta.height}`, fmtLabel(meta.format), formatBytes(item.size)];
+    if (meta.orientation && meta.orientation !== 1) metaParts.push(t("EXIF 方向 {n}", { n: meta.orientation }));
+    ui.lbMeta.textContent = metaParts.join(" · ");
+
+    const hasOut = lightboxHasOutput(item);
+    if (!hasOut && lb.src === "out") {
+      lb.src = "orig";
+      lb.zoomMode = "fit";
+      lb.x = 0;
+      lb.y = 0;
+      loadLightboxImage();
+    }
+    ui.lbCompare.hidden = !hasOut;
+    for (const b of ui.lbCompare.querySelectorAll("button[data-lb-src]")) {
+      const on = b.dataset.lbSrc === lb.src;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+
+    // Caption: dims / format / size flow + output info when available.
+    const pred = computeDims(meta.width, meta.height, settings);
+    const outFmt = resolveOutFormat(meta.format, settings.format);
+    const flow = `${meta.width}×${meta.height} → ${pred.w}×${pred.h} · ${fmtLabel(meta.format)} → ${fmtLabel(outFmt)}`;
+    if (item.status === "done" && item.result) {
+      const r = item.result;
+      const eng = r.meta.engine === "native" ? t("原生引擎") : "WASM Lanczos3";
+      const dir = r.dirRel && r.dirRel.length ? r.dirRel.join("/") + "/" : "";
+      ui.lbCaption.textContent = `${flow} · 输出 ${dir}${r.name} · ${r.meta.width_out}×${r.meta.height_out} · ${formatBytes(r.sizeOut)} · ${eng}${r.meta.fallback ? t("（回退）") : ""}`;
+    } else if (item.status === "failed") {
+      ui.lbCaption.textContent = `${flow} · 处理失败：${item.error || t("未知错误")}`;
+    } else if (item.status === "working") {
+      ui.lbCaption.textContent = `${flow} · ${t("正在处理…")}`;
+    } else {
+      ui.lbCaption.textContent = `${flow} · ${t("原图")} ${formatBytes(item.size)}`;
+    }
+
+    updateLightboxSelectBtn();
+  }
+
+  function gpuKey(item, src, stage) {
+    return `${item.id}|${src}|${stage}`;
+  }
+
+  function gpuPreviewBox(w, h) {
+    const cap = Math.min(2048, gpuLb.maxTex());
+    const scale = Math.min(1, cap / Math.max(1, w, h));
+    return { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) };
+  }
+
+  async function lightboxSourceFile(item, src) {
+    try {
+      if (src === "out") {
+        if (item.resultBlob) return item.resultBlob;
+        if (item.result && item.result.fileHandle) return await item.result.fileHandle.getFile();
+        return null;
+      }
+      const file = item.file || (item.fileHandle ? await item.fileHandle.getFile() : null);
+      if (file && item && !item.file) item.file = file;
+      return file;
+    } catch (_) { return null; }
+  }
+
+  function gpuUseTexture(entry, key) {
+    // Only the first texture of a *new render batch* may establish fit/alpha.
+    // A later preview->full upgrade must only swap pixels, otherwise an async
+    // full decode would reset a 100% zoom the user just requested.
+    const first = lb.presentedKey !== lb.renderKey;
+    lb.presentedKey = lb.renderKey;
+    lb.gpuTexture = entry;
+    lb.gpuKey = key;
+    lb.hasImage = true;
+    ui.lbSpinner.hidden = true;
+    ui.lbPlaceholder.hidden = true;
+    gpuLb.show();
+    if (first) {
+      lb.alpha = lb.talpha = 1;
+      if (!lb.viewLocked) layoutLightbox(true);
+      else drawLightbox();
+      lb.loadDir = 0;
+    } else {
+      drawLightbox();
+    }
+  }
+
+  function gpuSetStage(bitmap, key, crossFade) {
+    if (!bitmap) return false;
+    const entry = gpuLb.put(key, bitmap, bitmap.width, bitmap.height);
+    try { bitmap.close(); } catch (_) { /* ignore */ }
+    if (!entry) return false;
+    gpuUseTexture(entry, key);
+    if (crossFade) {
+      lb.alpha = Math.max(0.35, Math.min(1, lb.alpha || 0.35));
+      lb.talpha = 1;
+      lbStartAnim(190);
+    }
+    return true;
+  }
+
+  // Warm the previous/next preview textures while the current image is shown.
+  function gpuPrefetch(item, src) {
+    if (!gpuLb.isEnabled()) return;
+    const list = lightboxItems();
+    const idx = list.findIndex((i) => i.id === item.id);
+    if (idx < 0) return;
+    for (const d of [1, -1]) {
+      const neighbour = list[(idx + d + list.length) % list.length];
+      if (!neighbour || neighbour.id === item.id) continue;
+      const key = gpuKey(neighbour, src, "preview");
+      if (gpuLb.get(key)) continue;
+      const dims = lightboxDims(neighbour, src);
+      const box = gpuPreviewBox(dims.w, dims.h);
+      lightboxSourceFile(neighbour, src).then((file) => {
+        if (!file || !gpuLb.isEnabled()) return null;
+        return thumbPool.requestDecode(file, box.w, box.h);
+      }).then((r) => {
+        if (!r) return;
+        try { gpuLb.put(key, r.bitmap, r.width, r.height); } catch (_) { /* ignore */ }
+        try { r.bitmap.close(); } catch (_) { /* ignore */ }
+      }).catch(() => { /* prefetch is best-effort */ });
+    }
+  }
+
+  // Progressive GPU load: cached texture -> cached thumbnail -> ~2048 preview
+  // -> full resolution. Each step replaces the previous one with a short
+  // cross-fade, so the viewport never sits empty waiting for a huge decode.
+  async function gpuLoadImage(item, src, token, dims) {
+    const fullKey = gpuKey(item, src, "full");
+    const previewKey = gpuKey(item, src, "preview");
+    const thumbKey = gpuKey(item, src, "thumb");
+
+    // A cached full texture is final: show it and stop. A cached preview or
+    // thumbnail is only a first frame — it must NOT short-circuit the full
+    // decode, otherwise every image reached by arrow keys stays blurry at 100%.
+    const fullEntry = gpuLb.get(fullKey);
+    if (fullEntry) {
+      gpuUseTexture(fullEntry, fullKey);
+      gpuPrefetch(item, src);
+      return true;
+    }
+    const previewEntry = gpuLb.get(previewKey);
+    const thumbEntry = gpuLb.get(thumbKey);
+    if (previewEntry) {
+      gpuUseTexture(previewEntry, previewKey);
+      gpuPrefetch(item, src);
+    } else if (thumbEntry) {
+      gpuUseTexture(thumbEntry, thumbKey);
+    }
+
+    if (!lb.gpuTexture && src === "orig" && item.thumbUrl) {
+      try {
+        const blob = await fetch(item.thumbUrl).then((r) => r.blob());
+        const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+        if (token !== lb.loadToken) { bmp.close(); return false; }
+        gpuSetStage(bmp, thumbKey, false);
+      } catch (_) { /* thumbnail is only a first approximation */ }
+    }
+
+    const file = await lightboxSourceFile(item, src);
+    if (token !== lb.loadToken) return false;
+    if (!file) return !!lb.gpuTexture;
+
+    if (!previewEntry) {
+      const box = gpuPreviewBox(dims.w, dims.h);
+      try {
+        const r = await thumbPool.requestDecode(file, box.w, box.h);
+        if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return false; }
+        gpuSetStage(r.bitmap, previewKey, !!lb.gpuTexture);
+      } catch (_) {
+        return !!lb.gpuTexture;
+      }
+      if (token !== lb.loadToken) return true;
+    }
+    gpuPrefetch(item, src);
+
+    // Always attempt the full-resolution texture, even when a preview was
+    // already cached by neighbour prefetching.
+    if (dims.w <= gpuLb.maxTex() && dims.h <= gpuLb.maxTex()
+      && dims.w * dims.h * 4 <= 256 * 1024 * 1024 && !gpuLb.get(fullKey)) {
+      try {
+        const r = await thumbPool.requestDecode(file);
+        if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return true; }
+        gpuSetStage(r.bitmap, fullKey, true);
+      } catch (_) { /* preview stays usable */ }
+    }
+    return true;
+  }
+
+  async function loadLightboxImage() {
+    const item = lightboxItem();
+    const token = ++lb.loadToken;
+    if (lb.url) { try { URL.revokeObjectURL(lb.url); } catch (_) { /* ignore */ } lb.url = null; }
+    lbStopAnim();
+    lb.gpuTexture = null;
+    lb.hasImage = false;
+    lb.alpha = lb.talpha = 0;
+    try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    ui.lbImg.hidden = true;
+    ui.lbImg.onload = null;
+    ui.lbImg.onerror = null;
+    ui.lbImg.removeAttribute("src");
+    ui.lbPlaceholder.hidden = true;
+    ui.lbSpinner.hidden = false;
+    if (!item) { ui.lbSpinner.hidden = true; return; }
+
+    const src = lb.src === "out" ? "out" : "orig";
+    const renderKey = `${item.id}|${src}`;
+    // A genuinely new image/source unlocks the view; a reload of the same
+    // image (e.g. the 100% fallback) must keep the user's zoom intent.
+    if (lb.renderKey !== renderKey) {
+      lb.renderKey = renderKey;
+      lb.presentedKey = "";
+      lb.viewLocked = false;
+    }
+    const dims = lightboxDims(item, src);
+    lb.naturalW = dims.w;
+    lb.naturalH = dims.h;
+
+    // Formats the browser cannot decode (TIFF …) get an explicit placeholder
+    // instead of a failed <img> load.
+    if (src === "orig" && !NATIVE_IN.has(item.meta.format)) {
+      showLightboxPlaceholder(t("此格式无法在浏览器中预览（TIFF 等），可在检视窗查看信息。"));
+      return;
+    }
+
+    if (gpuLb.isEnabled() && !lb.forceImg) {
+      const ok = await gpuLoadImage(item, src, token, dims);
+      if (ok) return;
+      // GPU upload/decoding failed for this image: continue with the <img>
+      // fallback below so nothing is lost.
+      try { gpuLb.hide(); } catch (_) { /* ignore */ }
+      lb.gpuTexture = null;
+      ui.lbSpinner.hidden = false;
+    }
+
+    let url = null;
+    let file = null;
+    try {
+      if (src === "out") {
+        if (item.resultBlob) {
+          url = URL.createObjectURL(item.resultBlob);
+        } else if (item.result && item.result.fileHandle) {
+          file = await item.result.fileHandle.getFile();
+          if (token !== lb.loadToken) return;
+          url = URL.createObjectURL(file);
+        }
+      } else {
+        file = item.file || (item.fileHandle ? await item.fileHandle.getFile() : null);
+        if (file) {
+          item.file = file;
+          url = URL.createObjectURL(file);
+        }
+      }
+    } catch (_) {
+      url = null;
+    }
+    if (token !== lb.loadToken) {
+      if (url) { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }
+      return;
+    }
+    if (!url) {
+      showLightboxPlaceholder(src === "out" ? t("输出结果暂不可预览") : t("此格式无法在浏览器中预览（TIFF 等），可在检视窗查看信息。"));
+      return;
+    }
+
+    lb.url = url;
+    const img = ui.lbImg;
+    img.onload = () => {
+      if (token !== lb.loadToken) return;
+      ui.lbSpinner.hidden = true;
+      ui.lbPlaceholder.hidden = true;
+      img.hidden = false;
+      lb.hasImage = true;
+      lb.alpha = lb.talpha = 1;
+      lb.tscale = lb.fitScale;
+      lb.tx = lb.ty = 0;
+      if (lb.afterLoadActual) {
+        lb.afterLoadActual = false;
+        lightboxActual();
+      } else {
+        layoutLightbox(true);
+      }
+    };
+    img.onerror = () => {
+      if (token !== lb.loadToken) return;
+      showLightboxPlaceholder(t("无法解码此图片"));
+    };
+    img.src = url;
+  }
+
+  function showLightboxItem(item, dir = 0) {
+    lb.itemId = item.id;
+    lb.zoomMode = "fit";
+    lb.x = lb.tx = 0;
+    lb.y = lb.ty = 0;
+    lb.loadDir = dir;
+    lb.forceImg = false;
+    lb.afterLoadActual = false;
+    lb.drag = null;
+    lb.touch = null;
+    lb.pinch = null;
+    if (state.activeId !== item.id) setActiveItem(item.id);
+    refreshLightboxMeta();
+    loadLightboxImage();
+  }
+
+  function openLightbox(id) {
+    const item = itemById(id);
+    if (!item || !item.meta || item.status === "error") return;
+    if (!lb.open) {
+      lb.prevFocus = document.activeElement;
+      lb.open = true;
+      lb.geoDirty = true;
+      ui.lightbox.hidden = false;
+      document.body.classList.add("lb-open");
+    }
+    lb.src = "orig";
+    showLightboxItem(item);
+    try { ui.lbClose.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+  }
+
+  function closeLightbox() {
+    if (!lb.open) return;
+    lb.open = false;
+    lb.itemId = null;
+    lb.loadToken++;
+    lbStopAnim();
+    lb.gpuTexture = null;
+    lb.hasImage = false;
+    lb.alpha = lb.talpha = 0;
+    try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    if (lb.url) { try { URL.revokeObjectURL(lb.url); } catch (_) { /* ignore */ } lb.url = null; }
+    ui.lightbox.hidden = true;
+    ui.lbImg.hidden = true;
+    ui.lbImg.onload = null;
+    ui.lbImg.onerror = null;
+    ui.lbImg.removeAttribute("src");
+    ui.lbSpinner.hidden = true;
+    ui.lbPlaceholder.hidden = true;
+    ui.lbViewport.classList.remove("is-dragging");
+    document.body.classList.remove("lb-open");
+    lb.drag = null;
+    lb.touch = null;
+    lb.pinch = null;
+    const back = lb.prevFocus;
+    lb.prevFocus = null;
+    if (back && typeof back.focus === "function") {
+      try { back.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function lightboxNavigate(dir) {
+    if (!lb.open) return;
+    const list = lightboxItems();
+    if (!list.length) return;
+    let idx = list.findIndex((i) => i.id === lb.itemId);
+    if (idx < 0) idx = 0;
+    idx = (idx + dir + list.length) % list.length;
+    lb.src = "orig";
+    showLightboxItem(list[idx], dir);
+  }
+
+  function toggleLightboxSelection() {
+    if (isBusy()) return;
+    const item = lightboxItem();
+    if (!item || !item.selectable) return;
+    item.selected = !item.selected;
+    syncItemSelectionDom(item);
+    refreshStats();
+    updateLightboxSelectBtn();
+  }
+
+  function inspectorHidden() {
+    if (!ui.inspectorPanel) return false;
+    try { return getComputedStyle(ui.inspectorPanel).display === "none"; } catch (_) { return false; }
+  }
+
+  function lightboxShowInfo() {
+    if (!lb.open) return;
+    const item = lightboxItem();
+    closeLightbox();
+    if (!item) return;
+    if (isMobileViewport() || inspectorHidden()) {
+      openSheet("inspector");
+      return;
+    }
+    if (ui.exifPanel && typeof ui.exifPanel.scrollIntoView === "function") {
+      try { ui.exifPanel.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function lbPointerList() {
+    if (!lb.touch) lb.touch = new Map();
+    return [...lb.touch.values()];
+  }
+
+  // Pointer capture is deferred until a real drag starts: capturing on
+  // pointerdown would retarget the follow-up click to the viewport and make a
+  // plain click on the photo look like a click on the backdrop.
+  function onLbPointerDown(e) {
+    if (!lbHasImage()) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!lb.touch) lb.touch = new Map();
+    lb.touch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    lb.justDragged = false;
+    if (lb.touch.size === 1) {
+      lb.drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: lb.x, oy: lb.y, moved: false, captured: false, lastX: e.clientX, lastY: e.clientY, lastT: nowMs(), vx: 0, vy: 0 };
+      lb.pinch = null;
+    } else if (lb.touch.size === 2) {
+      for (const id of lb.touch.keys()) {
+        try { ui.lbViewport.setPointerCapture(id); } catch (_) { /* ignore */ }
+      }
+      const pts = lbPointerList();
+      lb.pinch = {
+        dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1,
+        scale: lb.scale || 1,
+      };
+      lb.drag = null;
+      lb.justDragged = true;
+    }
+  }
+
+  function onLbPointerMove(e) {
+    if (!lb.open || !lb.touch || !lb.touch.has(e.pointerId)) return;
+    lb.touch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (lb.touch.size >= 2 && lb.pinch) {
+      const pts = lbPointerList().slice(0, 2);
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const g = lbViewGeometry();
+      const cx = midX - (g.rect.left + g.rect.width / 2);
+      const cy = midY - (g.rect.top + g.rect.height / 2);
+      const target = Math.min(LB_MAX_SCALE, Math.max(LB_MIN_SCALE, lb.pinch.scale * (dist / lb.pinch.dist)));
+      setLightboxScale(target, cx, cy, "free");
+      lb.justDragged = true;
+      return;
+    }
+    if (lb.drag && lb.drag.id === e.pointerId) {
+      const dx = e.clientX - lb.drag.sx;
+      const dy = e.clientY - lb.drag.sy;
+      if (!lb.drag.moved) {
+        if (Math.abs(dx) + Math.abs(dy) <= 4) return; // still a click, not a drag
+        lb.drag.moved = true;
+        lb.justDragged = true;
+        if (!lb.drag.captured) {
+          lb.drag.captured = true;
+          try { ui.lbViewport.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+        }
+        ui.lbViewport.classList.add("is-dragging");
+      }
+      lb.x = lb.drag.ox + dx;
+      lb.y = lb.drag.oy + dy;
+      const t = nowMs();
+      const dt = Math.max(1, t - (lb.drag.lastT || t));
+      lb.drag.vx = (e.clientX - (lb.drag.lastX || e.clientX)) / dt;
+      lb.drag.vy = (e.clientY - (lb.drag.lastY || e.clientY)) / dt;
+      lb.drag.lastX = e.clientX;
+      lb.drag.lastY = e.clientY;
+      lb.drag.lastT = t;
+      // Dragging follows the pointer 1:1; no spring while the finger is down.
+      lbStopAnim();
+      lb.tx = lb.x;
+      lb.ty = lb.y;
+      applyLightboxTransform();
+    }
+  }
+
+  function onLbPointerUp(e) {
+    if (!lb.touch || !lb.touch.has(e.pointerId)) return;
+    lb.touch.delete(e.pointerId);
+    try { ui.lbViewport.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    if (lb.touch.size < 2) lb.pinch = null;
+    if (lb.touch.size === 1) {
+      const rest = lbPointerList()[0];
+      const id = [...lb.touch.keys()][0];
+      lb.drag = { id, sx: rest.x, sy: rest.y, ox: lb.x, oy: lb.y, moved: true, captured: true };
+    } else if (lb.touch.size === 0) {
+      const drag = lb.drag;
+      if (drag && drag.moved) {
+        const vx = Math.max(-3, Math.min(3, drag.vx || 0));
+        const vy = Math.max(-3, Math.min(3, drag.vy || 0));
+        if (Math.hypot(vx, vy) > 0.12 && !lbReducedMotion()) {
+          lb.tx = lb.x + vx * 140;
+          lb.ty = lb.y + vy * 140;
+          lbStartAnim(280);
+        }
+      }
+      lb.drag = null;
+      ui.lbViewport.classList.remove("is-dragging");
+    }
+  }
+
+  function onLbWheel(e) {
+    if (!lbHasImage()) return;
+    e.preventDefault();
+    const raw = Math.exp(-e.deltaY * 0.0015);
+    const factor = Math.min(1.7, Math.max(0.6, raw));
+    zoomLightboxBy(factor, e.clientX, e.clientY);
+  }
+
+  function onLbDblClick(e) {
+    if (!lbHasImage()) return;
+    if (lb.zoomMode === "fit") {
+      const g = lbViewGeometry();
+      const cx = e.clientX - (g.rect.left + g.rect.width / 2);
+      const cy = e.clientY - (g.rect.top + g.rect.height / 2);
+      lb.zoomMode = "free";
+      setLightboxScale(1, cx, cy, "free");
+    } else {
+      lightboxFit();
+    }
+  }
+
+  // --------------------------------------------------------- mobile sheets
+  let openSheetName = null;
+
+  function sheetIsOpen() {
+    return !!openSheetName;
+  }
+
+  function openSheet(name) {
+    const next = name === "inspector" ? "inspector" : "settings";
+    const mobile = isMobileViewport();
+    // Settings only slide in on mobile; the inspector drawer is also available
+    // on mid-width desktops where the third column is collapsed.
+    if (next === "settings" && !mobile) return;
+    if (next === "inspector" && !mobile && !inspectorHidden()) return;
+    openSheetName = next;
+    ui.settingsPanel.classList.toggle("is-open", next === "settings");
+    ui.inspectorPanel.classList.toggle("is-open", next === "inspector");
+    ui.sheetBackdrop.hidden = false;
+    document.body.classList.add("sheet-open");
+  }
+
+  function closeSheet() {
+    openSheetName = null;
+    if (ui.settingsPanel) ui.settingsPanel.classList.remove("is-open");
+    if (ui.inspectorPanel) ui.inspectorPanel.classList.remove("is-open");
+    if (ui.sheetBackdrop) ui.sheetBackdrop.hidden = true;
+    document.body.classList.remove("sheet-open");
+  }
+
+  // -------------------------------------------------------------- keyboard
+  function onKeyDown(e) {
+    if (e.defaultPrevented) return;
+    if (lb.open) {
+      if (e.key === "Escape") { e.preventDefault(); closeLightbox(); return; }
+      if (e.key === "ArrowLeft") { e.preventDefault(); lightboxNavigate(-1); return; }
+      if (e.key === "ArrowRight") { e.preventDefault(); lightboxNavigate(1); return; }
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomLightboxBy(1.25); return; }
+      if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomLightboxBy(0.8); return; }
+      if (e.key === "0") { e.preventDefault(); lightboxFit(); return; }
+      if (e.key === "1") { e.preventDefault(); lightboxActual(); return; }
+      return;
+    }
+    if (e.key === "Escape" && sheetIsOpen()) { e.preventDefault(); closeSheet(); return; }
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    if (e.key === "Enter" && state.activeId != null) {
+      const item = itemById(state.activeId);
+      if (item && item.meta && item.status !== "error" && t && t.closest && t.closest(".thumb-grid, .ledger")) {
+        e.preventDefault();
+        openLightbox(item.id);
+      }
+    }
+  }
+
+  let resizeRaf = 0;
+  function onWindowResize() {
+    if (resizeRaf) return;
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    resizeRaf = raf(() => {
+      resizeRaf = 0;
+      if (!isMobileViewport() && openSheetName) closeSheet();
+      syncMobileBar();
+      if (lb.open) { lb.geoDirty = true; layoutLightbox(false); }
+    });
+  }
+
+  // ---------------------------------------------------------------- events
+  function bindEvents() {
+    if (ui.langSeg) {
+      ui.langSeg.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-lang]");
+        if (!btn || btn.dataset.lang === I18N.lang) return;
+        I18N.setLanguage(btn.dataset.lang);
+      });
+    }
+    ui.pickBtn.addEventListener("click", pickFolder);
+    ui.changeFolderBtn.addEventListener("click", () => {
+      if (isBusy()) return;
+      if (state.importMode) { try { ui.fileInput.click(); } catch (_) { /* ignore */ } }
+      else pickFolder();
+    });
+    ui.rescanBtn.addEventListener("click", () => {
+      if (isBusy() || !state.dirHandle) return;
+      scanCurrent();
+    });
+    ui.startBtn.addEventListener("click", startProcessing);
+    ui.cancelBtn.addEventListener("click", requestCancel);
+    ui.cancelBtnMain.addEventListener("click", requestCancel);
+    ui.summaryClose.addEventListener("click", hideSummary);
+    ui.exportZipBtn.addEventListener("click", exportZip);
+    ui.shareZipBtn.addEventListener("click", shareZip);
+
+    // import / export mode
+    ui.importPickBtn.addEventListener("click", () => { if (!ui.importPickBtn.disabled) ui.fileInput.click(); });
+    ui.fileInput.addEventListener("change", () => { importFiles(ui.fileInput.files); });
+    ui.importModeBtn.addEventListener("click", () => setImportMode(true));
+    ui.dirModeBtn.addEventListener("click", () => setImportMode(false));
+    ui.resumeBtn.addEventListener("click", () => { resumeFolder(recentDirs[0]); });
+    ui.recentList.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-recent-id]");
+      if (!b) return;
+      const entry = recentDirs.find((r) => r.id === b.dataset.recentId);
+      if (entry) resumeFolder(entry);
+    });
+
+    // presets
+    ui.presetSelect.addEventListener("change", () => {
+      if (isBusy()) { renderPresetSelect(); return; }
+      const id = ui.presetSelect.value;
+      if (!id) return;
+      applyPreset(id);
+    });
+    ui.presetSaveBtn.addEventListener("click", () => { if (!ui.presetSaveBtn.disabled) openPresetForm(); });
+    ui.presetDeleteBtn.addEventListener("click", () => { if (!ui.presetDeleteBtn.disabled) deleteActivePreset(); });
+    ui.presetForm.addEventListener("submit", submitPresetForm);
+    ui.presetFormCancel.addEventListener("click", closePresetForm);
+    ui.presetName.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closePresetForm(); } });
+
+    // mode
+    ui.modeSeg.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-mode]");
+      if (!b || b.disabled || settings.mode === b.dataset.mode) return;
+      settings.mode = b.dataset.mode;
+      commitSettings({ rows: true });
+    });
+    ui.edgeChips.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-val]");
+      if (!b || b.disabled) return;
+      const v = Number(b.dataset.val);
+      if (settings.mode === "long_edge") settings.longEdge = v;
+      else settings.shortEdge = v;
+      commitSettings({ rows: true });
+    });
+    ui.edgeValue.addEventListener("input", () => {
+      const v = readNum(ui.edgeValue);
+      if (settings.mode === "long_edge") settings.longEdge = v;
+      else settings.shortEdge = v;
+      commitSettings({ rows: true });
+    });
+    ui.fitW.addEventListener("input", () => { settings.fitW = readNum(ui.fitW); commitSettings({ rows: true }); });
+    ui.fitH.addEventListener("input", () => { settings.fitH = readNum(ui.fitH); commitSettings({ rows: true }); });
+    ui.percentValue.addEventListener("input", () => { settings.percent = readNum(ui.percentValue); commitSettings({ rows: true }); });
+    ui.percentChips.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-val]");
+      if (!b || b.disabled) return;
+      settings.percent = Number(b.dataset.val);
+      commitSettings({ rows: true });
+    });
+    ui.noUpscale.addEventListener("change", () => { settings.noUpscale = ui.noUpscale.checked; commitSettings({ rows: true }); });
+
+    // format
+    ui.formatSeg.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-format]");
+      if (!b || b.disabled || settings.format === b.dataset.format) return;
+      settings.format = b.dataset.format;
+      commitSettings({ rows: true });
+    });
+    ui.qualityRange.addEventListener("input", () => {
+      const v = Math.round(Number(ui.qualityRange.value));
+      settings.quality = Math.min(100, Math.max(1, Number.isFinite(v) ? v : 82));
+      commitSettings({ rows: false });
+    });
+    ui.pngCompression.addEventListener("change", () => {
+      if (ui.pngCompression.disabled) return;
+      const v = ui.pngCompression.value;
+      settings.pngCompression = ["default", "fast", "best"].includes(v) ? v : "default";
+      commitSettings({ rows: false });
+    });
+    ui.bgColor.addEventListener("input", () => {
+      settings.background = /^#[0-9a-fA-F]{6}$/.test(ui.bgColor.value) ? ui.bgColor.value.toLowerCase() : "#ffffff";
+      commitSettings({ rows: false });
+    });
+    ui.engineSeg.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-engine]");
+      if (!b || b.disabled || settings.engine === b.dataset.engine) return;
+      settings.engine = b.dataset.engine === "wasm" ? "wasm" : "auto";
+      commitSettings({ rows: false });
+    });
+
+    // output
+    ui.outputSeg.addEventListener("change", (e) => {
+      const r = e.target.closest('input[name="outputMode"]');
+      if (!r || r.disabled) return;
+      settings.outputMode = r.value === "subfolder" ? "subfolder" : "same";
+      commitSettings({ rows: false });
+    });
+    ui.subfolderName.addEventListener("input", () => { settings.subfolder = ui.subfolderName.value; commitSettings({ rows: false }); });
+    ui.suffixInput.addEventListener("input", () => {
+      settings.suffix = ui.suffixInput.value;
+      settings.suffixEdited = true;
+      commitSettings({ rows: false });
+    });
+    ui.suffixReset.addEventListener("click", () => {
+      if (ui.suffixReset.disabled) return;
+      settings.suffixEdited = false;
+      settings.suffix = buildAutoSuffix(settings);
+      commitSettings({ rows: false });
+      toast(t("后缀已按当前规则自动生成"), "info", 2000);
+    });
+    ui.recursiveToggle.addEventListener("change", () => {
+      if (ui.recursiveToggle.disabled) return;
+      settings.recursive = ui.recursiveToggle.checked;
+      commitSettings({ rows: false });
+      if (state.dirHandle && state.status === "ready") scanCurrent();
+    });
+    ui.resetBtn.addEventListener("click", () => {
+      if (ui.resetBtn.disabled) return;
+      resetSettingsToDefault();
+    });
+    ui.clearCacheBtn.addEventListener("click", () => {
+      if (ui.clearCacheBtn.disabled) return;
+      clearThumbCache();
+    });
+
+    // view switch (thumbnail contact sheet / ledger list)
+    ui.viewSeg.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-view]");
+      if (!b || b.disabled || isBusy()) return;
+      const v = b.dataset.view === "list" ? "list" : "grid";
+      if (settings.view === v) return;
+      settings.view = v;
+      saveSettings();
+      applyView({ animate: false });
+    });
+
+    // selection + item activation (shared by the grid and the list)
+    ui.selectAll.addEventListener("change", () => {
+      if (isBusy()) return;
+      const on = ui.selectAll.checked;
+      ui.fileRows.classList.add("no-row-anim");
+      ui.thumbGrid.classList.add("no-row-anim");
+      for (const it of state.items) {
+        if (!it.selectable) continue;
+        it.selected = on;
+        syncItemSelectionDom(it);
+      }
+      refreshStats();
+    });
+    const onSelectChange = (e) => {
+      const cb = e.target.closest('input[data-role="select"]');
+      if (!cb) return;
+      const host = cb.closest("[data-id]");
+      const item = host ? itemById(Number(host.dataset.id)) : null;
+      if (!item) return;
+      if (isBusy()) { cb.checked = item.selected; return; }
+      item.selected = !!cb.checked && item.selectable;
+      syncItemSelectionDom(item);
+      refreshStats();
+    };
+    const onItemClick = (e) => {
+      if (e.target.closest("input, label.check")) return;
+      const host = e.target.closest("[data-id]");
+      if (!host) return;
+      const item = itemById(Number(host.dataset.id));
+      if (item) setActiveItem(item.id);
+    };
+    const onItemDblClick = (e) => {
+      if (e.target.closest("input, label.check")) return;
+      const host = e.target.closest("[data-id]");
+      if (!host) return;
+      const item = itemById(Number(host.dataset.id));
+      if (item && item.meta && item.status !== "error") openLightbox(item.id);
+    };
+    ui.fileRows.addEventListener("change", onSelectChange);
+    ui.fileRows.addEventListener("click", onItemClick);
+    ui.fileRows.addEventListener("dblclick", onItemDblClick);
+    ui.thumbGrid.addEventListener("change", onSelectChange);
+    ui.thumbGrid.addEventListener("click", onItemClick);
+    ui.thumbGrid.addEventListener("dblclick", onItemDblClick);
+    ui.thumbGrid.addEventListener("error", (e) => {
+      const img = e.target;
+      if (!img || !img.classList || !img.classList.contains("thumb-img")) return;
+      const card = img.closest(".thumb-card");
+      const item = card ? itemById(Number(card.dataset.id)) : null;
+      if (!item) return;
+      if (item.thumbUrl) { try { URL.revokeObjectURL(item.thumbUrl); } catch (_) { /* ignore */ } item.thumbUrl = null; }
+      item.thumbState = "failed";
+      patchCard(item);
+    }, true);
+
+    // inspector preview -> lightbox; EXIF collapse toggle
+    ui.previewFrame.addEventListener("click", () => {
+      if (state.activeId == null) return;
+      const item = itemById(state.activeId);
+      if (item && item.meta && item.status !== "error") openLightbox(item.id);
+    });
+    ui.exifToggle.addEventListener("click", () => {
+      const item = state.activeId != null ? itemById(state.activeId) : null;
+      if (!item || !item.meta) return;
+      exifCollapsed = !exifCollapsed;
+      renderExifPanel(item);
+    });
+
+    // lightbox
+    ui.lbClose.addEventListener("click", closeLightbox);
+    ui.lbPrev.addEventListener("click", () => lightboxNavigate(-1));
+    ui.lbNext.addEventListener("click", () => lightboxNavigate(1));
+    ui.lbZoomIn.addEventListener("click", () => zoomLightboxBy(1.25));
+    ui.lbZoomOut.addEventListener("click", () => zoomLightboxBy(0.8));
+    ui.lbZoomFit.addEventListener("click", lightboxFit);
+    ui.lbZoom100.addEventListener("click", lightboxActual);
+    ui.lbInfoBtn.addEventListener("click", lightboxShowInfo);
+    ui.lbSelectBtn.addEventListener("click", toggleLightboxSelection);
+    ui.lbCompare.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-lb-src]");
+      if (!b || !lb.open) return;
+      const src = b.dataset.lbSrc === "out" ? "out" : "orig";
+      if (src === lb.src) return;
+      const item = lightboxItem();
+      if (src === "out" && !lightboxHasOutput(item)) return;
+      lb.src = src;
+      lb.zoomMode = "fit";
+      lb.x = 0;
+      lb.y = 0;
+      refreshLightboxMeta();
+      loadLightboxImage();
+    });
+    ui.lbStage.addEventListener("click", (e) => {
+      if (lb.justDragged) { lb.justDragged = false; return; }
+      const t = e.target;
+      if (t === ui.lbCanvas) {
+        // The canvas covers the whole viewport; only clicks outside the image
+        // rectangle count as "blank space" and close the lightbox.
+        const g = lbViewGeometry();
+        const nx = (e.clientX - g.rect.left) / g.rect.width * 2 - 1;
+        const ny = 1 - (e.clientY - g.rect.top) / g.rect.height * 2;
+        if (nx < g.ndc[0] || nx > g.ndc[2] || ny > g.ndc[1] || ny < g.ndc[3]) closeLightbox();
+        return;
+      }
+      if (t !== ui.lbStage && t !== ui.lbViewport && t !== ui.lbPlaceholder) return;
+      closeLightbox();
+    });
+    ui.lbViewport.addEventListener("wheel", onLbWheel, { passive: false });
+    ui.lbViewport.addEventListener("pointerdown", onLbPointerDown);
+    ui.lbViewport.addEventListener("pointermove", onLbPointerMove);
+    ui.lbViewport.addEventListener("pointerup", onLbPointerUp);
+    ui.lbViewport.addEventListener("pointercancel", onLbPointerUp);
+    ui.lbViewport.addEventListener("dblclick", onLbDblClick);
+    ui.lbViewport.addEventListener("dragstart", (e) => e.preventDefault());
+
+    // mobile bar + sheets
+    ui.mobileSettingsBtn.addEventListener("click", () => openSheet("settings"));
+    ui.mobileInfoBtn.addEventListener("click", () => openSheet("inspector"));
+    ui.mobileExportBtn.addEventListener("click", exportZip);
+    ui.mobileStartBtn.addEventListener("click", startProcessing);
+    ui.settingsSheetClose.addEventListener("click", closeSheet);
+    ui.inspectorSheetClose.addEventListener("click", closeSheet);
+    ui.sheetBackdrop.addEventListener("click", closeSheet);
+
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onWindowResize);
+    window.addEventListener("orientationchange", onWindowResize);
+  }
+
+  // ------------------------------------------------------------------ init
+  function setupCompat() {
+    if (!supportsFSA) state.importMode = true;
+  }
+
+  function init() {
+    try { I18N.apply(document); if (I18N.markActive) I18N.markActive(); } catch (_) { /* i18n is best-effort */ }
+    setupCompat();
+    gpuLb.setLostHandler(() => {
+      lb.gpuTexture = null;
+      lb.hasImage = false;
+      lb.alpha = lb.talpha = 0;
+      lbStopAnim();
+      try { ui.lbImg.hidden = true; } catch (_) { /* ignore */ }
+      if (lb.open) loadLightboxImage();
+    });
+    gpuLb.init();
+    resolveActivePresetOnLoad();
+    bindEvents();
+    renderEmptyModeUI();
+    renderSettings();
+    refreshStats();
+    renderPreviewInfo(null);
+    renderExifPanel(null);
+    runCacheMaintenance();
+    loadRecentDirs().catch(() => { /* recent folders are best-effort */ });
+    workerClient.ready().then(() => {
+      wasmReady = true;
+      document.documentElement.dataset.wasm = "ready";
+      renderSettings();
+    }).catch((err) => {
+      wasmFailed = true;
+      document.documentElement.dataset.wasm = "error";
+      toast(t("处理核心初始化失败：{err}。请使用桌面版 Chrome / Edge 打开本页面。", { err: friendlyError(err) }), "error", 8000);
+      renderSettings();
+    });
+    document.documentElement.dataset.appReady = "1";
+  }
+
+  // Debug / test hook (used by automated tests; harmless in production).
+  window.__imgresizer = {
+    get state() { return state; },
+    get settings() { return settings; },
+    computeDims,
+    sanitizeSuffix,
+    sanitizeSubfolder,
+    scanCurrent,
+    startProcessing,
+    pickUniqueName,
+    workerClient,
+    thumbPool,
+    openLightbox,
+    closeLightbox,
+    openSheet,
+    closeSheet,
+    importFiles,
+    exportZip,
+    shareZip,
+    buildZipBlob,
+    runCacheMaintenance,
+    clearThumbCache,
+    setThumbCacheBudget(bytes) {
+      const n = Number(bytes);
+      if (Number.isFinite(n) && n > 0) {
+        thumbCacheBudget = n;
+        thumbCacheBudgetOverridden = true;
+      } else {
+        thumbCacheBudget = THUMB_CACHE_LIMIT;
+        thumbCacheBudgetOverridden = false;
+      }
+      return thumbCacheBudget;
+    },
+    get cacheStats() { return { ...cacheStats }; },
+    get thumbCacheBudget() { return thumbCacheBudget; },
+    get lightboxRenderer() { return gpuLb.isEnabled() ? "gpu" : "img"; },
+    get lightboxView() {
+      return {
+        scale: lb.scale, x: lb.x, y: lb.y, alpha: lb.alpha,
+        mode: lb.zoomMode, hasTexture: !!lb.gpuTexture, gpuKey: lb.gpuKey,
+        gpuCache: gpuLb.cacheSize, viewLocked: lb.viewLocked,
+        renderKey: lb.renderKey, presentedKey: lb.presentedKey, forceImg: lb.forceImg,
+      };
+    },
+  };
+
+  init();
+})();
