@@ -13,9 +13,10 @@
   const SETTINGS_KEY = "imgresizer-web-settings-v1";
   const PRESETS_KEY = "imgresizer-web-presets-v1";
   const DB_NAME = "imgresizer-web";
-  const DB_VERSION = 3;
+  const DB_VERSION = 4;
   const SUPPORTED_EXT = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"]);
-  const INSPECT_BYTES = 256 * 1024;
+  const INSPECT_START_BYTES = 256 * 1024;
+  const INSPECT_MAX_BYTES = 32 * 1024 * 1024;
   const EXIF_BYTES = 1024 * 1024;
   const INSPECT_CONCURRENCY = 4;
   const INSPECT_WRITE_BATCH = 48;
@@ -99,9 +100,18 @@
     5: t("转置（镜像后旋转 90°）"), 6: t("顺时针旋转 90°"), 7: t("逆时针旋转 90°（转置镜像）"),
     8: t("逆时针旋转 90°"),
   };
-  const THUMB_CACHE_VERSION = "t2";
-  const META_CACHE_VERSION = "i1";
+  const THUMB_CACHE_VERSION = "t3";
+  const META_CACHE_VERSION = "i2";
   const EXIF_CACHE_VERSION = "x2";
+  const TILE_CACHE_VERSION = "h1";
+  const TILE_SIZE = 1024;
+  const TILE_QUALITY = 85;
+  // Recycle only workers whose WASM linear memory high-water is actually large:
+  // respawning a worker per heavy-but-cheap task (thumbnails, base previews)
+  // made image loading noticeably slower.
+  const WASM_RECYCLE_BYTES = 96 * 1024 * 1024;
+  const TILE_CACHE_LIMIT = 2 * 1024 * 1024 * 1024;
+  const TILE_CACHE_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
   const THUMB_CACHE_LIMIT = 200 * 1024 * 1024;
   const THUMB_CACHE_MIN_BUDGET = 32 * 1024 * 1024;
   const THUMB_CACHE_QUOTA_RATIO = 0.05;
@@ -253,6 +263,8 @@
     lbCanvas: $("lbCanvas"),
     lbPlaceholder: $("lbPlaceholder"),
     lbSpinner: $("lbSpinner"),
+    lbTileLoading: $("lbTileLoading"),
+    lbTileLoadingText: $("lbTileLoadingText"),
     lbHint: $("lbHint"),
     lbCaption: $("lbCaption"),
     lbInfoBtn: $("lbInfoBtn"),
@@ -297,7 +309,18 @@
   let exifCollapsed = false;
   let exifRenderItemId = null;
   let lastSavedAt = null;
-  let cacheStats = { bytes: 0, count: 0, metaCount: 0 };
+  let cacheStats = { bytes: 0, count: 0, metaCount: 0, tileBytes: 0, tileCount: 0 };
+  const benchEvents = [];
+  function recordBench(kind, ms, extra) {
+    const entry = { kind, ms: Math.round(Number(ms) || 0), at: Date.now() };
+    if (extra && typeof extra === "object") {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v == null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") entry[k] = v;
+      }
+    }
+    benchEvents.push(entry);
+    if (benchEvents.length > 300) benchEvents.shift();
+  }
   let cacheStatsLoaded = false;
   let thumbCacheBudget = THUMB_CACHE_LIMIT;
   let thumbCacheBudgetOverridden = false;
@@ -354,7 +377,55 @@
     drag: null,
     touch: null,
     prevFocus: null,
+    baseLoading: false,
+    // Tile/base pipeline state for large images. Small images keep the legacy
+    // full-resolution texture / <img> path (baseFull === true).
+    baseFull: true,
+    baseW: 0,
+    baseH: 0,
+    baseBox: null,
+    baseImage: null,
+    placeholderBlur: false,
+    tileMode: false,
   };
+
+  const TILE_FADE_MS = 160;
+  const BASE_MAX_SIDE = 2048;
+  const CANVAS_TILE_BUDGET = 128 * 1024 * 1024;
+  const lbTiles = {
+    epoch: 0,
+    sourceKey: "",
+    meta: null,
+    building: false,
+    failed: false,
+    metaLoading: false,
+    visibleLoading: false,
+    pending: new Set(),
+    missing: new Set(),
+    tiffBands: false,
+    bandNeedsSessionMeta: false,
+    bandQueue: [],
+    bandRows: new Set(),
+    bandFailedRows: new Set(),
+    bandComplete: false,
+    bandRunning: false,
+    bandOpened: false,
+    bandOpenedKey: "",
+    bandOpenedEpoch: 0,
+    bandOpening: null,
+    bandOpeningKey: "",
+    bandOpeningEpoch: 0,
+    warmTimer: 0,
+    canvasBitmaps: new Map(),
+    canvasBytes: 0,
+    canvasCtx: null,
+    arrived: new Map(),
+    uploadQueue: [],
+    uploadRaf: 0,
+    prefetchTimer: 0,
+    fadeRaf: 0,
+  };
+  let tileBuildChain = Promise.resolve();
 
   // ----------------------------------------------------------- small utils
   // One reusable collator: constructing Intl.Collator inside a sort comparator
@@ -463,8 +534,111 @@
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  function translateErrorCode(code, args) {
+    const a = args && typeof args === "object" ? args : {};
+    switch (code) {
+      case "empty": return t("图片为空");
+      case "unknown_format": return t("无法识别的图片格式");
+      case "header_truncated": return t("图片头部信息不完整或已损坏");
+      case "unsupported_format": {
+        switch (String(a.kind || "")) {
+          case "psd": return t("暂不支持 PSD 文件，请先转换为 JPG / PNG / TIFF");
+          case "heif": return t("暂不支持 HEIC / AVIF 文件，请先转换为 JPG / PNG / TIFF");
+          case "isobmff": return t("暂不支持此容器格式，请先转换为 JPG / PNG / TIFF");
+          case "pdf": return t("这是 PDF 文档，不是图片");
+          case "archive": return t("这是压缩包，不是图片");
+          case "svg": return t("暂不支持 SVG 矢量图，请先转换为 JPG / PNG / TIFF");
+          default: return t("这是文本文件，不是图片");
+        }
+      }
+      case "too_large":
+        return t("图片像素过大（约 {mp} MP），浏览器版单张上限约 100 MP", { mp: a.mp != null ? a.mp : "?" });
+      case "output_too_large":
+        return t("输出尺寸 {w}×{h}（约 {mp} MP）超过浏览器版 100 MP 上限，请设置更小的目标尺寸", {
+          w: a.w != null ? a.w : "?", h: a.h != null ? a.h : "?", mp: a.mp != null ? a.mp : "?",
+        });
+      case "tiff_unsupported_large":
+        return t("此 TIFF 变体（{reason}）不支持流式处理，且图片约 {mp} MP 过大", {
+          reason: a.reason || "?", mp: a.mp != null ? a.mp : "?",
+        });
+      case "tiff_decode_failed":
+        return t("TIFF 解码失败：{detail}", { detail: a.detail || t("未知错误") });
+      case "decode_failed":
+        return t("解码失败：{detail}", { detail: a.detail || t("未知错误") });
+      case "read_header_failed":
+        return t("读取图片头失败：{detail}", { detail: a.detail || t("未知错误") });
+      case "read_dimensions_failed":
+        return t("读取图片尺寸失败：{detail}", { detail: a.detail || t("未知错误") });
+      case "zero_dimensions": return t("图片尺寸为 0");
+      case "encode_failed":
+        return t("编码失败：{detail}", { detail: a.detail || t("未知错误") });
+      case "resize_failed": return t("缩放失败");
+      default: return null;
+    }
+  }
+
+  function translateMetaError(meta, fallback) {
+    if (!meta || typeof meta !== "object") return fallback || t("无法读取图片信息");
+    if (meta.errorCode) {
+      const coded = translateErrorCode(String(meta.errorCode), meta.errorArgs);
+      if (coded != null) return coded;
+    }
+    if (meta.error) return t(String(meta.error));
+    return fallback || t("无法读取图片信息");
+  }
+
+  function coreErrorFromMeta(meta, fallback) {
+    const err = new Error(translateMetaError(meta, fallback || t("处理失败")));
+    if (meta && typeof meta === "object") {
+      err.meta = meta;
+      if (meta.errorCode) err.code = meta.errorCode;
+      if (meta.errorArgs && typeof meta.errorArgs === "object") err.args = meta.errorArgs;
+    }
+    return err;
+  }
+
+  function normalizeInspectMeta(meta) {
+    if (!meta || typeof meta !== "object") {
+      return { ok: false, error: t("无法读取图片信息"), errorCode: "unknown_format", errorArgs: {} };
+    }
+    if (meta.ok) {
+      const width = Math.max(0, Math.round(Number(meta.width) || 0));
+      const height = Math.max(0, Math.round(Number(meta.height) || 0));
+      const orientation = Math.min(8, Math.max(1, Math.round(Number(meta.orientation) || 1)));
+      return {
+        ok: true,
+        format: String(meta.format || "unknown"),
+        width,
+        height,
+        orientation,
+        pixels: width * height,
+        progressive: !!meta.progressive,
+      };
+    }
+    const out = { ok: false, error: String(meta.error || t("无法读取图片信息")) };
+    if (meta.errorCode) out.errorCode = String(meta.errorCode);
+    if (meta.errorArgs && typeof meta.errorArgs === "object") {
+      const args = {};
+      for (const [k, v] of Object.entries(meta.errorArgs)) {
+        if (v == null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") args[k] = v;
+      }
+      out.errorArgs = args;
+    }
+    return out;
+  }
+
   function friendlyError(err) {
     if (!err) return t("未知错误");
+    if (typeof err === "object") {
+      if (err.code) {
+        const coded = translateErrorCode(String(err.code), err.args || (err.meta && err.meta.errorArgs));
+        if (coded != null) return coded;
+      }
+      if (err.meta && typeof err.meta === "object" && (err.meta.errorCode || err.meta.error)) {
+        const msg = translateMetaError(err.meta, null);
+        if (msg) return msg;
+      }
+    }
     const name = err.name || "";
     const raw = String(err.message || err);
     switch (name) {
@@ -507,17 +681,24 @@
     return false;
   }
 
+  function lowMemoryDevice() {
+    const mem = Number(typeof navigator !== "undefined" && navigator.deviceMemory);
+    return Number.isFinite(mem) && mem > 0 && mem <= 4;
+  }
+
   function desiredPoolSize() {
     const hc = Math.max(1, Number(navigator.hardwareConcurrency) || 4);
+    const cap = lowMemoryDevice() ? 2 : 4;
     if (state.importMode || isMobileViewport()) return Math.min(2, Math.max(1, hc - 1));
-    return Math.min(4, Math.max(2, hc - 1));
+    return Math.min(cap, Math.max(2, hc - 1));
   }
 
   function thumbPoolSize() {
     const hc = Math.max(1, Number(navigator.hardwareConcurrency) || 4);
+    const cap = lowMemoryDevice() ? 2 : 3;
     if (isMobileViewport()) return 1;
     if (state.importMode) return Math.min(2, Math.max(1, hc - 1));
-    return Math.min(3, Math.max(2, hc - 1));
+    return Math.min(cap, Math.max(2, hc - 1));
   }
 
   function thumbMaxSide() {
@@ -536,7 +717,7 @@
       req.onupgradeneeded = (event) => {
         try {
           const db = req.result;
-          for (const name of ["handles", "thumbs", "exif", "kv", "meta", "cacheIndex"]) {
+          for (const name of ["handles", "thumbs", "exif", "kv", "meta", "cacheIndex", "tiles", "tileIndex"]) {
             if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
           }
           // v2 thumbnails had no lightweight index; drop them once so they
@@ -706,6 +887,135 @@
     }).catch(() => false);
   }
 
+  // ------------------------------------------------- persistent tile/base cache
+  function tileCachePrefix(sourceKey) {
+    return `tile|${TILE_CACHE_VERSION}|${sourceKey}|`;
+  }
+
+  async function tilePutEntries(entries) {
+    if (!entries.length) return false;
+    const db = await openDb();
+    if (!db) return false;
+    const ok = await new Promise((resolve) => {
+      try {
+        // Atomic across tile blobs and their lightweight index.
+        const tx = db.transaction(["tiles", "tileIndex"], "readwrite");
+        const tiles = tx.objectStore("tiles");
+        const index = tx.objectStore("tileIndex");
+        for (const e of entries) {
+          tiles.put(e.record, e.key);
+          index.put({
+            key: e.key, bytes: e.bytes, kind: e.kind, sourceKey: e.sourceKey,
+            lastUsed: e.record.lastUsed || Date.now(),
+          }, e.key);
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) { resolve(false); }
+    });
+    if (!ok) return false;
+    for (const e of entries) {
+      cacheStats.tileBytes += e.bytes;
+      if (e.kind === "tile") cacheStats.tileCount += 1;
+    }
+    if (cacheStatsLoaded) updateCacheUI();
+    return true;
+  }
+
+  async function tileGetMeta(sourceKey) {
+    const rec = await idbGet("tiles", tileCachePrefix(sourceKey) + "meta");
+    return rec && rec.meta ? rec.meta : null;
+  }
+
+  async function tileGetBase(sourceKey, bw, bh) {
+    const rec = await idbGet("tiles", tileCachePrefix(sourceKey) + `base|${bw}x${bh}`);
+    return rec && rec.blob ? rec.blob : null;
+  }
+
+  async function tilePutBase(sourceKey, bw, bh, blob) {
+    if (!blob) return false;
+    const key = tileCachePrefix(sourceKey) + `base|${bw}x${bh}`;
+    return tilePutEntries([{
+      key, kind: "base", sourceKey, bytes: blob.size,
+      record: { key, kind: "base", sourceKey, bw, bh, blob, lastUsed: Date.now() },
+    }]);
+  }
+
+  async function tileGetTileRec(sourceKey, x, y) {
+    return idbGet("tiles", tileCachePrefix(sourceKey) + `t|${x}_${y}`);
+  }
+
+  async function tilePutBundle(sourceKey, meta, payload) {
+    const prefix = tileCachePrefix(sourceKey);
+    const now = Date.now();
+    const bytesView = payload instanceof Uint8Array
+      ? payload
+      : new Uint8Array(payload.buffer || payload, payload.byteOffset || 0, payload.byteLength);
+    const tiles = [];
+    const tileSize = Math.max(1, Number(meta.tile) || TILE_SIZE);
+    for (const t of meta.tiles || []) {
+      const off = Number(t.off) || 0;
+      const len = Number(t.len) || 0;
+      if (len <= 0 || off + len > bytesView.byteLength) continue;
+      const bytes = bytesView.subarray(off, off + len);
+      const blob = new Blob([bytes], { type: meta.mime || "image/jpeg" });
+      // Store by tile-grid index (the renderer addresses tiles as tx_ty),
+      // keeping pixel-space position for the record geometry.
+      const ix = Math.floor((Number(t.x) || 0) / tileSize);
+      const iy = Math.floor((Number(t.y) || 0) / tileSize);
+      const key = `${prefix}t|${ix}_${iy}`;
+      tiles.push({
+        key, kind: "tile", sourceKey, bytes: blob.size,
+        record: {
+          key, kind: "tile", sourceKey, x: ix, y: iy, px: t.x, py: t.y, w: t.w, h: t.h,
+          mime: meta.mime || "image/jpeg", blob, lastUsed: now,
+        },
+      });
+    }
+    const metaKey = prefix + "meta";
+    // Commit tile blobs + metadata in one transaction so a partial build can
+    // never leave a meta record referencing missing tiles.
+    tiles.push({
+      key: metaKey, kind: "meta", sourceKey, bytes: 256,
+      record: { key: metaKey, kind: "meta", sourceKey, meta, lastUsed: now },
+    });
+    const ok = await tilePutEntries(tiles);
+    if (!ok) return false;
+    if (cacheStats.tileBytes > TILE_CACHE_LIMIT) trimTileCache().catch(() => { /* best effort */ });
+    return true;
+  }
+
+  async function trimTileCache() {
+    const index = await idbGetAll("tileIndex");
+    const live = [];
+    let total = 0;
+    for (const e of index) {
+      if (!e || typeof e.key !== "string") continue;
+      if (!e.key.startsWith(`tile|${TILE_CACHE_VERSION}|`)) continue;
+      const bytes = Number(e.bytes) || 0;
+      live.push({ key: e.key, bytes, kind: e.kind, lastUsed: Number(e.lastUsed) || 0 });
+      total += bytes;
+    }
+    if (total <= TILE_CACHE_LIMIT) return;
+    live.sort((a, b) => a.lastUsed - b.lastUsed);
+    const target = TILE_CACHE_LIMIT * 0.8;
+    let keptBytes = 0, keptTiles = 0;
+    for (const e of live) {
+      if (total > target) {
+        await idbDelete("tiles", e.key);
+        await idbDelete("tileIndex", e.key);
+        total = Math.max(0, total - e.bytes);
+      } else {
+        keptBytes += e.bytes;
+        if (e.kind === "tile") keptTiles += 1;
+      }
+    }
+    cacheStats.tileBytes = keptBytes;
+    cacheStats.tileCount = keptTiles;
+    updateCacheUI();
+  }
+
   // ------------------------------------------------------- worker pools
   const workerClient = (() => {
     let bootstrapped = false;
@@ -766,12 +1076,38 @@
       }
     }
 
+    function heavyBusy() {
+      return slots.some((s) => s.current && s.current.job && s.current.job.heavy);
+    }
+
+    function nextJobIndex() {
+      const hb = heavyBusy();
+      for (let i = 0; i < queue.length; i++) {
+        const j = queue[i];
+        if (j.heavy && hb) continue;
+        return i;
+      }
+      return -1;
+    }
+
+    function recycleSlot(slot) {
+      if (!slot || slot.dead) return;
+      slot.dead = true;
+      slot.status = "dead";
+      try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+      slots = slots.filter((s) => s !== slot);
+      if (!fatal) spawn(true, false);
+    }
+
     function pump() {
       if (fatal) return;
       while (queue.length) {
         const slot = slots.find((s) => s.status === "idle");
         if (!slot) break;
-        const job = queue.shift();
+        const idx = nextJobIndex();
+        if (idx < 0) break;
+        const job = queue.splice(idx, 1)[0];
+        if (!job) break;
         const id = job.id;
         slot.status = "busy";
         slot.current = { id, job };
@@ -835,7 +1171,10 @@
           const job = slot.current.job;
           slot.current = null;
           slot.status = "idle";
+          const wasmBytes = Number(msg.wasmBytes) || 0;
+          const recycle = wasmBytes >= WASM_RECYCLE_BYTES;
           try { job.resolve(msg); } catch (_) { /* ignore */ }
+          if (recycle) recycleSlot(slot);
           pump();
         }
       };
@@ -871,6 +1210,21 @@
       ensure(desiredPoolSize());
       if (fatal) return Promise.reject(fatal);
       const job = { id: ++seq, type, payload, transfer, resolve: null, reject: null };
+      if (type === "process" && payload) {
+        const sp = Number(payload.sourcePixels) || 0;
+        const fsz = Number(payload.fileSize) || 0;
+        const fmt = String(payload.sourceFormat || "");
+        const prog = !!payload.sourceProgressive;
+        if (fmt === "tiff") {
+          job.heavy = sp >= 80_000_000 || fsz >= 32 * 1024 * 1024;
+        } else if (fmt === "jpeg") {
+          // Progressive JPEG coefficient buffers scale with full source pixels;
+          // baseline JPEG DCT-scaled processing stays small for normal photos.
+          job.heavy = (prog && sp >= 32_000_000) || sp >= 120_000_000 || fsz >= 32 * 1024 * 1024;
+        } else {
+          job.heavy = sp >= 36_000_000 || fsz >= 24 * 1024 * 1024;
+        }
+      }
       const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
       queue.push(job);
       pump();
@@ -879,6 +1233,7 @@
 
     return {
       request,
+      loadWasmModule,
       ready() { ensure(1); return ready; },
       size() { return slots.filter((s) => !s.dead).length; },
       queueLength() { return queue.length; },
@@ -902,25 +1257,99 @@
       }
     }
 
+    function abortError() {
+      const err = new Error(t("操作已中断"));
+      err.name = "AbortError";
+      return err;
+    }
+
+    function nextJobIndex() {
+      const hb = slots.some((s) => s.busy && s.busy.heavy);
+      let best = -1;
+      let bestPriority = -Infinity;
+      for (let i = 0; i < queue.length; i++) {
+        const j = queue[i];
+        if (!j || j.cancelled) continue;
+        if (j.heavy && hb) continue;
+        const p = Number(j.priority) || 0;
+        if (p > bestPriority) { bestPriority = p; best = i; }
+      }
+      return best;
+    }
+
+    function recycleSlot(slot) {
+      if (!slot || slot.dead) return;
+      slot.dead = true;
+      try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+      slots = slots.filter((s) => s !== slot);
+      if (!fatal) spawn();
+    }
+
     function pump() {
       if (fatal) return;
       while (queue.length) {
-        const slot = slots.find((s) => !s.busy);
+        const slot = slots.find((s) => s.ready && !s.busy);
         if (!slot) break;
-        const job = queue.shift();
+        const idx = nextJobIndex();
+        if (idx < 0) break;
+        const job = queue.splice(idx, 1)[0];
+        if (!job || job.cancelled) {
+          if (job) { try { job.reject(abortError()); } catch (_) { /* ignore */ } }
+          continue;
+        }
         const id = job.id;
         slot.busy = job;
+        if (job.t0 == null) job.t0 = nowMs();
         try {
           slot.worker.postMessage({
             id, type: job.type, file: job.file,
             targetW: job.targetW, targetH: job.targetH, quality: job.quality,
             format: job.format, background: job.background,
+            sourceW: job.sourceW, sourceH: job.sourceH,
+            sourceFormat: job.sourceFormat, sourceOrientation: job.sourceOrientation,
+            options: job.options,
           });
         } catch (err) {
           slot.busy = null;
           try { job.reject(err); } catch (_) { /* ignore */ }
         }
       }
+    }
+
+    function cancelJobs(pred) {
+      let count = 0;
+      queue = queue.filter((job) => {
+        let hit = false;
+        try { hit = !!pred(job); } catch (_) { hit = false; }
+        if (!hit) return true;
+        count++;
+        job.cancelled = true;
+        try { job.reject(abortError()); } catch (_) { /* ignore */ }
+        return false;
+      });
+      for (const slot of [...slots]) {
+        if (!slot.busy) continue;
+        let hit = false;
+        try { hit = !!pred(slot.busy); } catch (_) { hit = false; }
+        if (!hit) continue;
+        const job = slot.busy;
+        slot.busy = null;
+        slot.dead = true;
+        count++;
+        try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+        slots = slots.filter((s) => s !== slot);
+        try { job.reject(abortError()); } catch (_) { /* ignore */ }
+        if (!fatal) spawn();
+      }
+      pump();
+      return count;
+    }
+
+    function rejectFromReply(job, msg) {
+      const err = new Error(msg.error || t("图像生成失败"));
+      if (msg.errorCode) err.code = msg.errorCode;
+      if (msg.errorArgs && typeof msg.errorArgs === "object") err.args = msg.errorArgs;
+      try { job.reject(err); } catch (_) { /* ignore */ }
     }
 
     function spawn() {
@@ -934,16 +1363,31 @@
         failAll(err);
         return false;
       }
-      const slot = { worker, busy: null, dead: false };
+      const slot = { worker, busy: null, dead: false, ready: false };
       slots.push(slot);
       worker.onmessage = (event) => {
         const msg = event.data;
         if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready" || msg.type === "init-error") {
+          // Even if WASM init failed, native codecs in this worker remain
+          // usable, so release queued jobs instead of deadlocking.
+          slot.ready = true;
+          pump();
+          return;
+        }
         if (!slot.busy || msg.id !== slot.busy.id) return;
         const job = slot.busy;
         slot.busy = null;
-        if (msg.ok && (msg.blob || msg.bitmap)) job.resolve(msg);
-        else job.reject(new Error(msg.error || t("图像生成失败")));
+        if (job.t0 != null) {
+          recordBench(`worker-${job.type}`, nowMs() - job.t0, {
+            ok: !!(msg.ok && (msg.blob || msg.bitmap || msg.payload)),
+          });
+        }
+        const wasmBytes = Number(msg.wasmBytes) || 0;
+        const recycle = wasmBytes >= WASM_RECYCLE_BYTES;
+        if (msg.ok && (msg.blob || msg.bitmap || msg.payload)) job.resolve(msg);
+        else rejectFromReply(job, msg);
+        if (recycle) recycleSlot(slot);
         pump();
       };
       worker.onerror = (event) => {
@@ -960,6 +1404,15 @@
         if (slots.length === 0) failAll(err);
         else { spawn(); pump(); }
       };
+      workerClient.loadWasmModule().then((mod) => {
+        if (slot.dead) return;
+        worker.postMessage({ type: "init", module: mod });
+      }).catch(() => {
+        // WASM unavailable: unblock native-only jobs.
+        if (slot.dead) return;
+        slot.ready = true;
+        pump();
+      });
       return true;
     }
 
@@ -974,40 +1427,237 @@
       }
     }
 
-    function request(file, targetW, targetH, quality) {
+    function metaFields(meta) {
+      const m = meta && typeof meta === "object" ? meta : null;
+      return {
+        sourceW: m ? Number(m.width) || 0 : 0,
+        sourceH: m ? Number(m.height) || 0 : 0,
+        sourceFormat: m ? String(m.format || "") : "",
+        sourceOrientation: m ? Number(m.orientation) || 1 : 1,
+      };
+    }
+
+    function heavyImageJob(meta, file, type) {
+      if (type === "tiles") return true;
+      const m = meta && typeof meta === "object" ? meta : null;
+      const px = m ? (Number(m.width) || 0) * (Number(m.height) || 0) : 0;
+      const fmt = m ? String(m.format || "") : "";
+      const prog = !!(m && m.progressive);
+      const fsz = Number(file && file.size) || 0;
+      if (fmt === "jpeg") {
+        // Baseline thumbnails / previews are DCT-scaled to small buffers and
+        // should stay parallel; progressive coefficient buffers scale with
+        // full source pixels, and truly huge files are serialized.
+        return (prog && px >= 24_000_000) || px >= 120_000_000 || fsz >= 24 * 1024 * 1024;
+      }
+      if (fmt === "tiff") {
+        // Streaming TIFF thumbnails/previews are cheap even for large images.
+        return px >= 160_000_000 || fsz >= 32 * 1024 * 1024;
+      }
+      return px >= 40_000_000 || fsz >= 24 * 1024 * 1024;
+    }
+
+    function enqueueJob(job, front) {
+      if (front) queue.unshift(job);
+      else queue.push(job);
+      pump();
+      return new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+    }
+
+    function request(file, targetW, targetH, quality, meta) {
       ensure(thumbPoolSize());
       if (fatal) return Promise.reject(fatal);
-      const job = { id: ++seq, type: "thumb", file, targetW, targetH, quality, resolve: null, reject: null };
-      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
-      queue.push(job);
-      pump();
-      return p;
+      const job = {
+        id: ++seq, type: "thumb", file, targetW, targetH, quality, priority: 1,
+        heavy: heavyImageJob(meta, file, "thumb"),
+        ...metaFields(meta), resolve: null, reject: null,
+      };
+      return enqueueJob(job, false);
     }
 
     // Lightbox decodes jump the queue ahead of thumbnails; the resulting
     // ImageBitmap is transferred (not copied) to the page for GPU upload.
-    function requestDecode(file, targetW, targetH) {
+    function requestDecode(file, targetW, targetH, meta) {
       ensure(thumbPoolSize());
       if (fatal) return Promise.reject(fatal);
-      const job = { id: ++seq, type: "decode", file, targetW: targetW || 0, targetH: targetH || 0, resolve: null, reject: null };
-      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
-      queue.unshift(job);
-      pump();
-      return p;
+      const job = {
+        id: ++seq, type: "decode", file, targetW: targetW || 0, targetH: targetH || 0, priority: 2,
+        heavy: heavyImageJob(meta, file, "decode"),
+        ...metaFields(meta), resolve: null, reject: null,
+      };
+      return enqueueJob(job, true);
     }
 
-    // Inspector previews jump the queue ahead of thumbnails.
-    function requestPreview(file, targetW, targetH, format, background) {
+    // Inspector previews and lightbox base previews jump ahead of thumbnails.
+    function requestPreview(file, targetW, targetH, format, background, meta) {
       ensure(thumbPoolSize());
       if (fatal) return Promise.reject(fatal);
-      const job = { id: ++seq, type: "preview", file, targetW, targetH, quality: PREVIEW_QUALITY, format, background, resolve: null, reject: null };
-      const p = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
-      queue.unshift(job);
-      pump();
-      return p;
+      const job = {
+        id: ++seq, type: "preview", file, targetW, targetH, quality: PREVIEW_QUALITY,
+        format, background, priority: 2, heavy: heavyImageJob(meta, file, "preview"),
+        ...metaFields(meta), resolve: null, reject: null,
+      };
+      return enqueueJob(job, true);
     }
 
-    return { request, requestPreview, requestDecode, size() { return slots.length; }, pending() { return slots.filter((s) => s.busy).length; } };
+    // High-resolution tile bundle build for the persistent lightbox cache.
+    // Lowest priority; the serial tile build chain keeps at most one big
+    // decode/tile job in flight, and abort tags let navigation cancel it.
+    function requestTiles(file, options, meta, tag) {
+      ensure(thumbPoolSize());
+      if (fatal) return Promise.reject(fatal);
+      const job = {
+        id: ++seq, type: "tiles", file, options: options || {}, priority: 0, heavy: true,
+        tag: tag || "", ...metaFields(meta), resolve: null, reject: null,
+      };
+      return enqueueJob(job, false);
+    }
+
+    function cancelByTag(prefix) {
+      const p = String(prefix || "");
+      if (!p) return 0;
+      return cancelJobs((job) => !!job.tag && String(job.tag).startsWith(p));
+    }
+
+    return {
+      request, requestPreview, requestDecode, requestTiles, cancelByTag,
+      size() { return slots.length; },
+      pending() { return slots.filter((s) => s.busy).length; },
+    };
+  })();
+
+  // Dedicated TIFF tile session worker: holds the compressed input in WASM
+  // once and answers per-tile-row band requests without re-reading the file.
+  const tileWorker = (() => {
+    let worker = null;
+    let initPromise = null;
+    let initResolve = null;
+    let initReject = null;
+    let seq = 0;
+    const pending = new Map();
+
+    function failAll(err) {
+      if (initReject) {
+        const r = initReject;
+        initResolve = null;
+        initReject = null;
+        try { r(err); } catch (_) { /* ignore */ }
+      }
+      for (const job of pending.values()) {
+        try { job.reject(err); } catch (_) { /* ignore */ }
+      }
+      pending.clear();
+    }
+
+    function spawn() {
+      if (worker) return initPromise;
+      let w, url;
+      try {
+        url = URL.createObjectURL(new Blob([ui.thumbWorkerSrc.textContent], { type: "text/javascript" }));
+        w = new Worker(url);
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        initPromise = Promise.reject(err);
+        return initPromise;
+      }
+      worker = w;
+      initPromise = new Promise((resolve, reject) => {
+        initResolve = resolve;
+        initReject = reject;
+      });
+      w.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready") {
+          if (initResolve) {
+            const r = initResolve;
+            initResolve = null;
+            initReject = null;
+            r();
+          }
+          return;
+        }
+        if (msg.type === "init-error") {
+          if (initReject) {
+            const r = initReject;
+            initResolve = null;
+            initReject = null;
+            r(new Error(msg.error || t("处理核心初始化失败")));
+          }
+          return;
+        }
+        const job = pending.get(msg.id);
+        if (!job) return;
+        pending.delete(msg.id);
+        if (msg.ok) {
+          try { job.resolve(msg); } catch (_) { /* ignore */ }
+          return;
+        }
+        const err = new Error(msg.error || t("图像生成失败"));
+        if (msg.errorCode) err.code = msg.errorCode;
+        if (msg.errorArgs && typeof msg.errorArgs === "object") err.args = msg.errorArgs;
+        try { job.reject(err); } catch (_) { /* ignore */ }
+      };
+      w.onerror = (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        const err = new Error((event && event.message) || t("图像线程异常退出"));
+        failAll(err);
+        close();
+      };
+      workerClient.loadWasmModule().then((mod) => {
+        if (worker !== w) return;
+        w.postMessage({ type: "init", module: mod });
+      }).catch((err) => {
+        if (worker !== w) return;
+        failAll(err);
+      });
+      return initPromise;
+    }
+
+    function request(type, payload) {
+      const p = spawn();
+      return p.then(() => new Promise((resolve, reject) => {
+        if (!worker) { reject(new Error(t("处理核心尚未就绪"))); return; }
+        const id = ++seq;
+        pending.set(id, { resolve, reject });
+        try {
+          worker.postMessage({ id, type, ...payload });
+        } catch (err) {
+          pending.delete(id);
+          reject(err);
+        }
+      }));
+    }
+
+    function open(file, options, key) {
+      return request("tile-open", { file, options: options || {}, key: key || "" });
+    }
+    function band(tyStart, tyEnd) {
+      return request("tile-band", { tyStart, tyEnd });
+    }
+    function close() {
+      const w = worker;
+      worker = null;
+      initPromise = null;
+      const err = new Error(t("操作已中断"));
+      err.name = "AbortError";
+      for (const job of pending.values()) {
+        try { job.reject(err); } catch (_) { /* ignore */ }
+      }
+      pending.clear();
+      if (initReject) {
+        const r = initReject;
+        initResolve = null;
+        initReject = null;
+        try { r(err); } catch (_) { /* ignore */ }
+      }
+      if (w) {
+        try { w.postMessage({ type: "tile-close" }); } catch (_) { /* ignore */ }
+        try { w.terminate(); } catch (_) { /* ignore */ }
+      }
+    }
+
+    return { open, band, close };
   })();
 
   // -------------------------------------------------- worker payload helpers
@@ -1038,6 +1688,13 @@
     // Explicit PNG compression levels only exist in the WASM encoder, so route
     // those jobs there instead of silently ignoring the setting.
     if (outFmt === "png" && (runSettings.pngCompression === "fast" || runSettings.pngCompression === "best")) return false;
+    // Huge JPEGs go through the WASM DCT-scaled decoder: the browser would
+    // otherwise materialise the full 100-300 MP bitmap before resizing.
+    if (inFmt === "jpeg") {
+      const w = Number(item.meta && item.meta.width) || 0;
+      const h = Number(item.meta && item.meta.height) || 0;
+      if (w * h > 24_000_000 || Math.max(w, h) > 6000 || (Number(item.size) || 0) > 12 * 1024 * 1024) return false;
+    }
     return typeof createImageBitmap === "function" && typeof OffscreenCanvas !== "undefined";
   }
 
@@ -1898,8 +2555,16 @@
     }
   }
 
+  function thumbMetaErrorText(item) {
+    if (!item || (item.status !== "error" && item.status !== "failed")) return "";
+    return item.error || (item.status === "error" ? t("无法读取图片信息") : t("处理失败"));
+  }
+
   function thumbPhHtml(item) {
-    if (item.status === "error") return `<em>${t("无法读取")}</em>`;
+    if (item.status === "error") {
+      const msg = item.error || t("无法读取图片信息");
+      return `<em>${t("无法读取")}</em><small class="thumb-error">${esc(msg)}</small>`;
+    }
     if (!item.meta) return `<i class="spinner"></i>`;
     const label = fmtLabel(item.meta.format) || "IMG";
     if (item.thumbState === "failed") return `<b>${esc(label)}</b><small>${t("无预览")}</small>`;
@@ -1939,12 +2604,13 @@
     const aria = esc(t("选择 {name}", { name: item.name }));
     const hasThumb = !!item.thumbUrl;
     const statusHtml = thumbStatusHtml(item);
+    const errText = thumbMetaErrorText(item);
     const num = String(index + 1).padStart(2, "0");
     const style = index < 40 ? ` style="--i:${index}"` : "";
     return `<article class="${classes.join(" ")}" data-id="${item.id}"${style}>` +
       `<div class="thumb-frame">` +
         `<div class="thumb-ph"${hasThumb ? " hidden" : ""}>${thumbPhHtml(item)}</div>` +
-        `<img class="thumb-img" alt="" draggable="false"${hasThumb ? ` src="${esc(item.thumbUrl)}"` : " hidden"}>` +
+        `<img class="thumb-img${hasThumb ? " is-revealing" : ""}" alt="" draggable="false"${hasThumb ? ` src="${esc(item.thumbUrl)}"` : " hidden"}>` +
         `<label class="check thumb-check"><input type="checkbox" data-role="select" ${item.selected ? "checked" : ""} ${cbDisabled ? "disabled" : ""} aria-label="${aria}"><span></span></label>` +
         `<span class="fmt-chip thumb-fmt ${chipCls}">${esc(chipText)}</span>` +
         `<span class="thumb-no">${num}</span>` +
@@ -1953,6 +2619,7 @@
       `<div class="thumb-meta">` +
         `<div class="thumb-name" title="${esc(item.relPath)}">${esc(item.name)}</div>` +
         `<div class="thumb-sub"><span class="thumb-dims">${esc(thumbDimsText(item))}</span><span class="thumb-size">${esc(thumbSizeText(item))}</span></div>` +
+        (errText ? `<div class="thumb-error-line" title="${esc(errText)}">${esc(errText)}</div>` : "") +
       `</div>` +
     `</article>`;
   }
@@ -1981,6 +2648,20 @@
     const size = card.querySelector(".thumb-size");
     if (size) size.textContent = thumbSizeText(item);
 
+    const errText = thumbMetaErrorText(item);
+    let errNode = card.querySelector(".thumb-error-line");
+    if (errText) {
+      if (!errNode) {
+        const sub = card.querySelector(".thumb-sub");
+        if (sub) sub.insertAdjacentHTML("afterend", `<div class="thumb-error-line" title="${esc(errText)}">${esc(errText)}</div>`);
+      } else {
+        errNode.title = errText;
+        errNode.textContent = errText;
+      }
+    } else if (errNode) {
+      errNode.remove();
+    }
+
     const statusWrap = card.querySelector(".thumb-status");
     if (statusWrap) {
       const html = thumbStatusHtml(item);
@@ -1992,12 +2673,17 @@
     const img = card.querySelector(".thumb-img");
     if (img) {
       if (item.thumbUrl) {
-        if (img.getAttribute("src") !== item.thumbUrl) img.src = item.thumbUrl;
+        if (img.getAttribute("src") !== item.thumbUrl) {
+          img.classList.remove("is-revealing");
+          img.src = item.thumbUrl;
+          img.classList.add("is-revealing");
+        }
         img.hidden = false;
         if (ph) ph.hidden = true;
       } else {
         img.hidden = true;
         img.removeAttribute("src");
+        img.classList.remove("is-revealing");
         if (ph) { ph.hidden = false; ph.innerHTML = thumbPhHtml(item); }
       }
     }
@@ -2115,18 +2801,27 @@
   function updateCacheUI() {
     if (!ui.cacheInfo) return;
     const meta = cacheStats.metaCount ? t(" · 信息 {n} 条", { n: cacheStats.metaCount }) : "";
-    ui.cacheInfo.textContent = cacheStats.count || cacheStats.metaCount
-      ? t("缩略图缓存：{bytes}{count}{meta}", { bytes: formatBytes(cacheStats.bytes), count: cacheStats.count ? t("（{n} 张）", { n: cacheStats.count }) : "", meta })
+    const tiles = cacheStats.tileCount || cacheStats.tileBytes
+      ? t(" · 高清瓦片 {n} 张 / {bytes}", { n: cacheStats.tileCount, bytes: formatBytes(cacheStats.tileBytes) })
+      : "";
+    ui.cacheInfo.textContent = cacheStats.count || cacheStats.metaCount || tiles
+      ? t("缩略图缓存：{bytes}{count}{meta}{tiles}", { bytes: formatBytes(cacheStats.bytes), count: cacheStats.count ? t("（{n} 张）", { n: cacheStats.count }) : "", meta, tiles })
       : t("缩略图缓存：0 B");
-    ui.clearCacheBtn.disabled = isBusy() || (cacheStats.bytes <= 0 && cacheStats.count <= 0 && cacheStats.metaCount <= 0);
+    ui.clearCacheBtn.disabled = isBusy() || (cacheStats.bytes <= 0 && cacheStats.count <= 0 && cacheStats.metaCount <= 0 && cacheStats.tileBytes <= 0);
   }
 
   async function loadThumbCacheStats() {
     const index = await idbGetAll("cacheIndex");
     const metas = await idbGetAll("meta");
+    const tileIndex = await idbGetAll("tileIndex");
     let bytes = 0;
     for (const e of index) bytes += Number(e && e.bytes) || 0;
-    cacheStats = { bytes, count: index.length, metaCount: metas.length };
+    let tileBytes = 0, tileCount = 0;
+    for (const e of tileIndex) {
+      tileBytes += Number(e && e.bytes) || 0;
+      if (e && e.kind === "tile") tileCount += 1;
+    }
+    cacheStats = { bytes, count: index.length, metaCount: metas.length, tileBytes, tileCount };
     cacheStatsLoaded = true;
     updateCacheUI();
   }
@@ -2231,7 +2926,38 @@
         }
       }
 
-      cacheStats = { bytes, count, metaCount };
+      const tileIndex = await idbGetAll("tileIndex");
+      const liveTiles = [];
+      let tileTotal = 0;
+      for (const e of tileIndex) {
+        const key = e && typeof e.key === "string" ? e.key : null;
+        const lastUsed = Number(e && e.lastUsed) || 0;
+        if (!key || !key.startsWith(`tile|${TILE_CACHE_VERSION}|`) || now - lastUsed > TILE_CACHE_MAX_IDLE_MS) {
+          if (key) {
+            await idbDelete("tiles", key);
+            await idbDelete("tileIndex", key);
+          }
+          continue;
+        }
+        const sz = Number(e.bytes) || 0;
+        liveTiles.push({ key, bytes: sz, kind: e.kind || "", lastUsed });
+        tileTotal += sz;
+      }
+      liveTiles.sort((a, b) => a.lastUsed - b.lastUsed);
+      const tileTarget = TILE_CACHE_LIMIT * 0.8;
+      let tileBytes = 0, tileCount = 0;
+      for (const e of liveTiles) {
+        if (tileTotal > tileTarget) {
+          await idbDelete("tiles", e.key);
+          await idbDelete("tileIndex", e.key);
+          tileTotal = Math.max(0, tileTotal - e.bytes);
+          continue;
+        }
+        tileBytes += e.bytes;
+        if (e.kind === "tile") tileCount += 1;
+      }
+
+      cacheStats = { bytes, count, metaCount, tileBytes, tileCount };
       cacheStatsLoaded = true;
       updateCacheUI();
     })().catch(() => { /* cache is best-effort */ }).finally(() => {
@@ -2264,7 +2990,7 @@
         bytes = Math.max(0, bytes - e.bytes);
         count = Math.max(0, count - 1);
       }
-      cacheStats = { bytes, count, metaCount: cacheStats.metaCount };
+      cacheStats = { ...cacheStats, bytes, count };
       updateCacheUI();
     } finally {
       cacheTrimming = false;
@@ -2277,9 +3003,12 @@
     await idbClear("cacheIndex");
     await idbClear("meta");
     await idbClear("exif");
-    cacheStats = { bytes: 0, count: 0, metaCount: 0 };
+    await idbClear("tiles");
+    await idbClear("tileIndex");
+    cacheStats = { bytes: 0, count: 0, metaCount: 0, tileBytes: 0, tileCount: 0 };
+    resetLightboxTiles();
     updateCacheUI();
-    toast(t("本地缓存已清除（缩略图、图片信息、EXIF；当前画面保留）"), "info", 3000);
+    toast(t("本地缓存已清除（缩略图、图片信息、EXIF、高清瓦片；当前画面保留）"), "info", 3000);
   }
 
   function attachThumb(item, blob) {
@@ -2313,7 +3042,7 @@
       const scale = Math.min(1, side / Math.max(meta.width, meta.height));
       const rw = Math.max(1, Math.round(meta.width * scale));
       const rh = Math.max(1, Math.round(meta.height * scale));
-      const reply = await thumbPool.request(file, rw, rh, THUMB_QUALITY);
+      const reply = await thumbPool.request(file, rw, rh, THUMB_QUALITY, meta);
       if (gen !== thumbGen) return;
       const blob = reply.blob;
       const entry = {
@@ -2538,18 +3267,20 @@
     ));
   }
 
-  function applyInspectResult(item, meta) {
-    if (meta && meta.ok) {
+  function applyInspectResult(item, rawMeta) {
+    const meta = normalizeInspectMeta(rawMeta);
+    if (meta.ok) {
       item.meta = meta;
       item.status = "idle";
       item.selectable = true;
       item.selected = true;
       item.error = null;
     } else {
+      item.meta = null;
       item.status = "error";
       item.selectable = false;
       item.selected = false;
-      item.error = (meta && meta.error) || t("无法读取图片信息");
+      item.error = translateMetaError(meta, t("无法读取图片信息"));
     }
   }
 
@@ -2576,11 +3307,27 @@
       item.file = file;
       item.size = item.size || file.size || 0;
       if (!item.mtime && file.lastModified) item.mtime = file.lastModified;
-      const head = await file.slice(0, INSPECT_BYTES).arrayBuffer();
-      const reply = await workerClient.request("inspect", { bytes: head }, [head]);
-      resultMeta = reply.meta || { ok: false, error: t("无法读取图片信息") };
+      const fileSize = Number(file.size) || 0;
+      const maxBytes = Math.min(fileSize, INSPECT_MAX_BYTES);
+      let limit = Math.min(fileSize, INSPECT_START_BYTES);
+      for (;;) {
+        const head = await file.slice(0, limit).arrayBuffer();
+        const reply = await workerClient.request("inspect", { bytes: head }, [head]);
+        let meta = reply.meta || { ok: false, error: t("无法读取图片信息") };
+        if (meta && meta.retry && limit < maxBytes) {
+          const next = Math.min(maxBytes, Math.max(limit * 2, limit + 1));
+          if (next > limit) { limit = next; continue; }
+        }
+        if (meta && meta.retry) {
+          meta = { ...meta };
+          delete meta.retry;
+          if (!meta.errorCode) meta.errorCode = "header_truncated";
+        }
+        resultMeta = normalizeInspectMeta(meta);
+        break;
+      }
     } catch (err) {
-      resultMeta = { ok: false, error: friendlyError(err) };
+      resultMeta = normalizeInspectMeta({ ok: false, error: friendlyError(err) });
     }
     applyInspectResult(item, resultMeta);
     if (session) {
@@ -3053,7 +3800,7 @@
       const rh = Math.max(1, Math.round(pred.h * scale));
       // Generation runs on a worker: no createImageBitmap/canvas work on the
       // main thread, and preview jobs jump ahead of queued thumbnails.
-      const reply = await thumbPool.requestPreview(file, rw, rh, outFmt, hexToRgb(settings.background));
+      const reply = await thumbPool.requestPreview(file, rw, rh, outFmt, hexToRgb(settings.background), meta);
       if (token !== previewToken) return;
       const blob = reply.blob;
       if (!blob) throw new Error(t("无法生成预览"));
@@ -3074,10 +3821,10 @@
       img.src = url;
       img.hidden = false;
       ui.previewEmpty.hidden = true;
-    } catch (_) {
+    } catch (err) {
       if (token !== previewToken) return;
       ui.previewFrame.classList.remove("is-loading");
-      showPreviewPlaceholder(t("无法预览此图片"));
+      showPreviewPlaceholder(t("无法预览此图片：{err}", { err: friendlyError(err) }));
     }
   }
 
@@ -3186,7 +3933,7 @@
     } else if (item.status === "failed") {
       add(t("处理结果"), `失败：${item.error || t("处理失败")}`);
     }
-    return `<div class="exif-group file-groupt("><h4>文件信息</h4><dl class=")exif-list">${rows.join("")}</dl></div>`;
+    return `<div class="exif-group is-file"><h4>${esc(t("文件信息"))}</h4><dl class="exif-list">${rows.join("")}</dl></div>`;
   }
 
   function renderExifPanel(item) {
@@ -3515,17 +4262,34 @@
               quality: runSettings.quality,
               background: hexToRgb(runSettings.background),
             };
-            reply = await workerClient.request("process", { file, options, native });
+            reply = await workerClient.request("process", {
+              file, options, native,
+              sourcePixels: Math.max(0, Number(meta.width) || 0) * Math.max(0, Number(meta.height) || 0),
+              sourceFormat: String(meta.format || ""),
+              sourceProgressive: !!meta.progressive,
+              fileSize: Number(file.size) || 0,
+            });
           } else {
-            reply = await workerClient.request("process", { file, options });
+            reply = await workerClient.request("process", {
+              file, options,
+              sourcePixels: Math.max(0, Number(meta.width) || 0) * Math.max(0, Number(meta.height) || 0),
+              sourceFormat: String(meta.format || ""),
+              sourceProgressive: !!meta.progressive,
+              fileSize: Number(file.size) || 0,
+            });
           }
           const rmeta = reply.meta;
-          if (!rmeta || !rmeta.ok) throw new Error((rmeta && rmeta.error) || t("处理失败"));
+          if (!rmeta || !rmeta.ok) throw coreErrorFromMeta(rmeta, t("处理失败"));
           const outBytes = reply.bytes;
           if (!(outBytes instanceof ArrayBuffer)) throw new Error(t("处理结果为空"));
           outcome = { ok: true, bytes: outBytes, meta: rmeta, elapsedMs: nowMs() - t0 };
         } catch (err) {
-          outcome = { ok: false, error: friendlyError(err) };
+          outcome = {
+            ok: false,
+            error: friendlyError(err),
+            errorCode: err && err.code,
+            errorArgs: err && err.args,
+          };
         } finally {
           // Never leave other workers waiting on a pixel slot that this
           // iteration took. This was the "everything stuck at 处理中" bug.
@@ -3899,14 +4663,22 @@
     let bindLayout = null;
     let sampler = null;
     let maxTex = 8192;
+    const MAX_LAYERS = 64;
+    const UNIFORM_STRIDE = 256;
     let viewW = 1, viewH = 1, dpr = 1;
     let onLost = null;
     const cache = new Map();
-    // A single 36 MP photo is ~144 MB as RGBA8; keep enough budget for one
-    // full-resolution texture plus the small preview/thumbnail textures.
-    const CACHE_BUDGET = 320 * 1024 * 1024;
+    // GPU texture LRU budget: enough for base + viewport tile ring; shrank on
+    // low-memory devices. Small images still fit their full texture here.
+    const CACHE_BUDGET = (Number(typeof navigator !== "undefined" && navigator.deviceMemory) || 4) <= 4
+      ? 128 * 1024 * 1024
+      : 192 * 1024 * 1024;
     let cacheBytes = 0;
     let activeKey = null;
+    // The currently displayed main texture (base / full image) must never be
+    // evicted by tile uploads: zooming back out hides the tile layer and shows
+    // this texture alone.
+    let pinnedKey = null;
 
     const SHADER = `
 struct Params { rect: vec4f, alpha: f32, pad0: f32, pad1: f32, pad2: f32, };
@@ -3953,7 +4725,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         const module = device.createShaderModule({ code: SHADER });
         bindLayout = device.createBindGroupLayout({
           entries: [
-            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
             { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
             { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
           ],
@@ -3978,7 +4750,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
           },
           primitive: { topology: "triangle-list" },
         });
-        uniformBuffer = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        uniformBuffer = device.createBuffer({ size: UNIFORM_STRIDE * MAX_LAYERS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         vertexBuffer = device.createBuffer({ size: 48, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
         new Float32Array(vertexBuffer.getMappedRange()).set([
           0, 0, 1, 0, 0, 1,
@@ -4016,13 +4788,18 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       cache.clear();
       cacheBytes = 0;
       activeKey = null;
+      pinnedKey = null;
+    }
+
+    function setPinned(key) {
+      pinnedKey = key || null;
     }
 
     function evict(keepKey) {
       while (cacheBytes > CACHE_BUDGET && cache.size > 1) {
         let oldest = null;
         for (const e of cache.values()) {
-          if (e.key === keepKey || e.key === activeKey) continue;
+          if (e.key === keepKey || e.key === activeKey || e.key === pinnedKey) continue;
           if (!oldest || e.lastUsed < oldest.lastUsed) oldest = e;
         }
         if (!oldest) break;
@@ -4063,7 +4840,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         bindGroup: device.createBindGroup({
           layout: bindLayout,
           entries: [
-            { binding: 0, resource: { buffer: uniformBuffer } },
+            { binding: 0, resource: { buffer: uniformBuffer, size: 32 } },
             { binding: 1, resource: sampler },
             { binding: 2, resource: texture.createView() },
           ],
@@ -4090,13 +4867,22 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       } catch (_) { /* device lost is handled by the lost handler */ }
     }
 
-    function render(entry, rect, alpha) {
+    function renderLayers(layers) {
       if (!enabled || !context) return;
-      if (!entry) { blank(); return; }
-      activeKey = entry.key;
+      if (!layers || !layers.length) { blank(); return; }
+      const count = Math.min(layers.length, MAX_LAYERS);
+      const params = new Float32Array(count * 64);
+      for (let i = 0; i < count; i++) {
+        const l = layers[i];
+        const b = i * 64;
+        params[b] = l.rect[0];
+        params[b + 1] = l.rect[1];
+        params[b + 2] = l.rect[2];
+        params[b + 3] = l.rect[3];
+        params[b + 4] = l.alpha;
+      }
       try {
-        device.queue.writeBuffer(uniformBuffer, 0,
-          new Float32Array([rect[0], rect[1], rect[2], rect[3], alpha, 0, 0, 0]));
+        device.queue.writeBuffer(uniformBuffer, 0, params);
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginRenderPass({
           colorAttachments: [{
@@ -4105,12 +4891,22 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
           }],
         });
         pass.setPipeline(pipeline);
-        pass.setBindGroup(0, entry.bindGroup);
         pass.setVertexBuffer(0, vertexBuffer);
-        pass.draw(6);
+        for (let i = 0; i < count; i++) {
+          const entry = layers[i].entry;
+          if (!entry || !entry.bindGroup) continue;
+          activeKey = entry.key;
+          pass.setBindGroup(0, entry.bindGroup, [i * UNIFORM_STRIDE]);
+          pass.draw(6);
+        }
         pass.end();
         device.queue.submit([encoder.finish()]);
       } catch (_) { /* next frame or device.lost will recover */ }
+    }
+
+    function render(entry, rect, alpha) {
+      if (!entry) { blank(); return; }
+      renderLayers([{ entry, rect, alpha }]);
     }
 
     function show() {
@@ -4125,7 +4921,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
 
     return {
       init, isEnabled() { return enabled; }, maxTex() { return maxTex; },
-      setLostHandler, resize, get, put, blank, render, show, hide, clear,
+      setLostHandler, setPinned, resize, get, put, blank, render, renderLayers, show, hide, clear,
       get cacheSize() { return cache.size; },
     };
   })();
@@ -4157,9 +4953,1028 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
+  // ------------------------------------------------- lightbox base + tiles
+  function tileSourceKey(item, src) {
+    if (src === "out") {
+      const r = item.result || {};
+      const rm = r.meta || {};
+      return `out|${cacheFolderKey(item)}|${r.name || item.relPath || item.name || ""}|${r.sizeOut || 0}|${rm.width_out || 0}x${rm.height_out || 0}`;
+    }
+    return `src|${cacheFolderKey(item)}|${item.relPath || item.name || ""}|${item.size || 0}|${itemMtime(item)}`;
+  }
+
+  function clearLightboxBaseImage() {
+    if (lb.baseImage && typeof lb.baseImage.close === "function") {
+      try { lb.baseImage.close(); } catch (_) { /* ignore */ }
+    }
+    lb.baseImage = null;
+    lb.placeholderBlur = false;
+  }
+
+  function resetLightboxTiles() {
+    const oldEpoch = lbTiles.epoch;
+    if (oldEpoch > 0) {
+      try { thumbPool.cancelByTag(`tiles|${oldEpoch}|`); } catch (_) { /* ignore */ }
+    }
+    lbTiles.epoch = oldEpoch + 1;
+    if (lbTiles.prefetchTimer) { clearTimeout(lbTiles.prefetchTimer); lbTiles.prefetchTimer = 0; }
+    if (lbTiles.uploadRaf) { try { cancelAnimationFrame(lbTiles.uploadRaf); } catch (_) { /* ignore */ } lbTiles.uploadRaf = 0; }
+    if (lbTiles.fadeRaf) { try { cancelAnimationFrame(lbTiles.fadeRaf); } catch (_) { /* ignore */ } lbTiles.fadeRaf = 0; }
+    for (const rec of lbTiles.canvasBitmaps.values()) {
+      try { rec.bitmap.close(); } catch (_) { /* ignore */ }
+    }
+    lbTiles.canvasBitmaps.clear();
+    lbTiles.canvasBytes = 0;
+    for (const task of lbTiles.uploadQueue) {
+      if (task && task.bitmap) { try { task.bitmap.close(); } catch (_) { /* ignore */ } }
+    }
+    lbTiles.uploadQueue.length = 0;
+    lbTiles.sourceKey = "";
+    lbTiles.meta = null;
+    lbTiles.building = false;
+    lbTiles.failed = false;
+    lbTiles.metaLoading = false;
+    lbTiles.visibleLoading = false;
+    if (ui.lbTileLoading) ui.lbTileLoading.hidden = true;
+    lbTiles.pending.clear();
+    lbTiles.missing.clear();
+    lbTiles.arrived.clear();
+    lbTiles.tiffBands = false;
+    lbTiles.bandNeedsSessionMeta = false;
+    lbTiles.bandQueue.length = 0;
+    lbTiles.bandRows.clear();
+    lbTiles.bandFailedRows.clear();
+    lbTiles.bandComplete = false;
+    lbTiles.bandRunning = false;
+    lbTiles.bandOpened = false;
+    lbTiles.bandOpenedKey = "";
+    lbTiles.bandOpenedEpoch = 0;
+    lbTiles.bandOpening = null;
+    lbTiles.bandOpeningKey = "";
+    lbTiles.bandOpeningEpoch = 0;
+    if (lbTiles.warmTimer) { clearTimeout(lbTiles.warmTimer); lbTiles.warmTimer = 0; }
+    try { tileWorker.close(); } catch (_) { /* ignore */ }
+  }
+
+  function setLightboxBaseLoading(loading) {
+    lb.baseLoading = !!loading;
+    if (ui.lbSpinner) ui.lbSpinner.hidden = !lb.baseLoading;
+    if (lb.baseLoading) {
+      lbTiles.visibleLoading = false;
+      if (ui.lbTileLoading) ui.lbTileLoading.hidden = true;
+    } else {
+      updateLightboxTileLoadingUI();
+    }
+  }
+
+  function lightboxTileLayerStrengthAt(scale, panX, panY, gOpt) {
+    if (!lb.tileMode || lb.baseFull) return 0;
+    if (!lb.naturalW || !lb.naturalH) return 0;
+    const bw = lb.baseW || 0;
+    const bh = lb.baseH || 0;
+    if (!bw || !bh) return 0;
+    const s = scale || 1;
+    const g = gOpt || lbViewGeometry();
+    const screenW = lb.naturalW * s;
+    const screenH = lb.naturalH * s;
+    // Base is already pixel-sharp at this display size: hide the tile layer.
+    if (screenW <= bw * 1.02 && screenH <= bh * 1.02) return 0;
+    // Fit view and below always show the base only (Micasa parity): keep the
+    // tile cache warm but hide the HD layer.
+    if (lb.fitScale > 0 && s <= lb.fitScale * 1.02) return 0;
+    // Whole image (or most of it) is visible; tiles add no detail benefit.
+    const visW = Math.min(1, g.vw / Math.max(1, screenW));
+    const visH = Math.min(1, g.vh / Math.max(1, screenH));
+    if (visW > 0.75 && visH > 0.75) return 0;
+    const ratio = Math.max(screenW / Math.max(1, bw), screenH / Math.max(1, bh));
+    const t = Math.max(0, Math.min(1, (ratio - 1.02) / 0.13));
+    return t * t * (3 - 2 * t);
+  }
+
+  function lightboxTileLayerStrength() {
+    if (!lb.tileMode || lb.baseFull) return 0;
+    return lightboxTileLayerStrengthAt(lb.scale || 1, lb.x || 0, lb.y || 0);
+  }
+
+  function lightboxVisibleTilesCovered() {
+    const meta = lbTiles.meta;
+    if (!meta || !meta.cols || !meta.rows) return true;
+    const g = lbViewGeometry();
+    const range = lightboxTileGridRange(meta, lb.scale || 1, lb.x || 0, lb.y || 0, g);
+    if (!range) return true;
+    for (let ty = range.y0; ty <= range.y1; ty++) {
+      for (let tx = range.x0; tx <= range.x1; tx++) {
+        const key = `${lbTiles.sourceKey}|${tx}_${ty}`;
+        if (lbTiles.missing.has(key)) continue;
+        if (!lightboxTileInMemory(tx, ty)) return false;
+      }
+    }
+    return true;
+  }
+
+  function lightboxTileLoadingActive() {
+    if (!lb.open || !lb.tileMode || lb.baseFull || !lbTiles.sourceKey) return false;
+    if (lightboxTileLayerStrength() <= 0.001) return false;
+    if (!lbTiles.meta) {
+      if (lbTiles.failed) return false;
+      if (lbTiles.tiffBands && lbTiles.bandNeedsSessionMeta && !lbTiles.bandComplete) return true;
+      return !!(lbTiles.metaLoading || lbTiles.building || (lbTiles.tiffBands && lbTiles.bandOpened === false && lbTiles.bandOpening));
+    }
+    if (lbTiles.building) return true;
+    return !lightboxVisibleTilesCovered();
+  }
+
+  function updateLightboxTileLoadingUI() {
+    if (!ui.lbTileLoading) return;
+    const active = !lb.baseLoading && lightboxTileLoadingActive();
+    if (lbTiles.visibleLoading === active) return;
+    lbTiles.visibleLoading = active;
+    ui.lbTileLoading.hidden = !active;
+  }
+
+  function lightboxBaseBox(dims) {
+    const scale = Math.min(1, BASE_MAX_SIDE / Math.max(1, dims.w, dims.h));
+    return {
+      w: Math.max(1, Math.round(dims.w * scale)),
+      h: Math.max(1, Math.round(dims.h * scale)),
+    };
+  }
+
+  function lbTileMemKey(tx, ty) {
+    return `${lbTiles.sourceKey}|${tx}_${ty}`;
+  }
+
+  function lightboxTileGpuKey(memKey) {
+    return `tile|${memKey}`;
+  }
+
+  function getLightbox2dContext() {
+    if (lbTiles.canvasCtx) return lbTiles.canvasCtx;
+    try {
+      const ctx = ui.lbCanvas.getContext("2d");
+      if (!ctx) return null;
+      lbTiles.canvasCtx = ctx;
+      return ctx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function lightboxTileFade(memKey) {
+    const start = lbTiles.arrived.get(memKey);
+    if (start == null || lbReducedMotion()) return 1;
+    const k = (nowMs() - start) / TILE_FADE_MS;
+    return k >= 1 ? 1 : Math.max(0, k);
+  }
+
+  function scheduleLightboxTileFade() {
+    if (!lb.open) return;
+    if (lbReducedMotion()) { drawLightbox(); return; }
+    if (lbTiles.fadeRaf) return;
+    const step = () => {
+      lbTiles.fadeRaf = 0;
+      if (!lb.open) return;
+      const now = nowMs();
+      let active = false;
+      for (const [key, start] of [...lbTiles.arrived]) {
+        if (now - start >= TILE_FADE_MS + 20) lbTiles.arrived.delete(key);
+        else active = true;
+      }
+      drawLightbox();
+      if (active) lbTiles.fadeRaf = requestAnimationFrame(step);
+    };
+    lbTiles.fadeRaf = requestAnimationFrame(step);
+  }
+
+  function lightboxTileGridRange(meta, scale, panX, panY, g) {
+    const s = scale || 1;
+    const imgW = lb.naturalW * s;
+    const imgH = lb.naturalH * s;
+    if (!(imgW > 0) || !(imgH > 0)) return null;
+    const left = g.vw / 2 + (panX || 0) - imgW / 2;
+    const top = g.vh / 2 + (panY || 0) - imgH / 2;
+    const u0 = Math.max(0, Math.min(1, (0 - left) / imgW));
+    const u1 = Math.max(0, Math.min(1, (g.vw - left) / imgW));
+    const v0 = Math.max(0, Math.min(1, (0 - top) / imgH));
+    const v1 = Math.max(0, Math.min(1, (g.vh - top) / imgH));
+    if (!(u1 > u0) || !(v1 > v0)) return null;
+    const cols = meta.cols;
+    const rows = meta.rows;
+    const tileSize = Math.max(1, Number(meta.tile) || TILE_SIZE);
+    const decW = Math.max(1, Number(meta.dec_w) || 1);
+    const decH = Math.max(1, Number(meta.dec_h) || 1);
+    // Tile fractions come from the decoded pixel size (the last row/column can
+    // be partial), not from cols/rows.
+    const x0 = Math.max(0, Math.min(cols - 1, Math.floor((u0 * decW) / tileSize)));
+    const x1 = Math.max(0, Math.min(cols - 1, Math.floor(Math.max(0, u1 * decW - 0.001) / tileSize)));
+    const y0 = Math.max(0, Math.min(rows - 1, Math.floor((v0 * decH) / tileSize)));
+    const y1 = Math.max(0, Math.min(rows - 1, Math.floor(Math.max(0, v1 * decH - 0.001) / tileSize)));
+    if (x1 < x0 || y1 < y0) return null;
+    return { x0, x1, y0, y1, imgW, imgH, left, top };
+  }
+
+  function lightboxTileNdcRect(meta, tx, ty, g) {
+    const px = tx * meta.tile;
+    const py = ty * meta.tile;
+    const u0 = px / meta.dec_w;
+    const v0 = py / meta.dec_h;
+    const u1 = Math.min(meta.dec_w, px + meta.tile) / meta.dec_w;
+    const v1 = Math.min(meta.dec_h, py + meta.tile) / meta.dec_h;
+    const lx = g.ndc[0] + (g.ndc[2] - g.ndc[0]) * u0;
+    const rx = g.ndc[0] + (g.ndc[2] - g.ndc[0]) * u1;
+    const tyN = g.ndc[1] + (g.ndc[3] - g.ndc[1]) * v0;
+    const byN = g.ndc[1] + (g.ndc[3] - g.ndc[1]) * v1;
+    return [lx, tyN, rx, byN];
+  }
+
+  function lightboxTileCanvasRect(meta, tx, ty, imgW, imgH, left, top) {
+    const px = tx * meta.tile;
+    const py = ty * meta.tile;
+    const u0 = px / meta.dec_w;
+    const v0 = py / meta.dec_h;
+    const u1 = Math.min(meta.dec_w, px + meta.tile) / meta.dec_w;
+    const v1 = Math.min(meta.dec_h, py + meta.tile) / meta.dec_h;
+    return {
+      x: left + u0 * imgW,
+      y: top + v0 * imgH,
+      w: (u1 - u0) * imgW,
+      h: (v1 - v0) * imgH,
+    };
+  }
+
+  function computeLightboxTilePlan() {
+    const meta = lbTiles.meta;
+    if (!meta || !meta.cols || !meta.rows || !meta.dec_w || !meta.dec_h) return null;
+    const g = lbViewGeometry();
+    const animating = !!lb.raf
+      || Math.abs((lb.tscale || 1) - (lb.scale || 1)) > 1e-3
+      || Math.abs((lb.tx || 0) - (lb.x || 0)) > 1
+      || Math.abs((lb.ty || 0) - (lb.y || 0)) > 1;
+    const scale = animating ? (lb.tscale || lb.scale || 1) : (lb.scale || 1);
+    const panX = animating ? (lb.tx || 0) : (lb.x || 0);
+    const panY = animating ? (lb.ty || 0) : (lb.y || 0);
+    const needsTiles = lightboxTileLayerStrengthAt(scale, panX, panY, g) > 0.001;
+    const range = lightboxTileGridRange(meta, scale, panX, panY, g);
+    if (!range) return { needsTiles, candidates: [] };
+    let lx0 = range.x0 - 1;
+    let lx1 = range.x1 + 1;
+    let ly0 = range.y0 - 1;
+    let ly1 = range.y1 + 1;
+    let avx = 0;
+    let avy = 0;
+    if (lb.drag && lb.drag.moved) {
+      avx = lb.drag.vx || 0;
+      avy = lb.drag.vy || 0;
+    } else {
+      const dx = (lb.tx || 0) - (lb.x || 0);
+      const dy = (lb.ty || 0) - (lb.y || 0);
+      if (Math.abs(dx) > 12) avx = Math.sign(dx) * 0.5;
+      if (Math.abs(dy) > 12) avy = Math.sign(dy) * 0.5;
+    }
+    // Drag lookahead: dragging the image right exposes tiles to the left.
+    if (avx > 0.12) lx0 -= 1;
+    else if (avx < -0.12) lx1 += 1;
+    if (avy > 0.12) ly0 -= 1;
+    else if (avy < -0.12) ly1 += 1;
+    lx0 = Math.max(0, lx0);
+    ly0 = Math.max(0, ly0);
+    lx1 = Math.min(meta.cols - 1, lx1);
+    ly1 = Math.min(meta.rows - 1, ly1);
+    const imgW = lb.naturalW * scale;
+    const imgH = lb.naturalH * scale;
+    const uc = Math.max(0, Math.min(1, 0.5 - panX / Math.max(1, imgW)));
+    const vc = Math.max(0, Math.min(1, 0.5 - panY / Math.max(1, imgH)));
+    const cx = uc * meta.cols - 0.5;
+    const cy = vc * meta.rows - 0.5;
+    const candidates = [];
+    for (let ty = ly0; ty <= ly1; ty++) {
+      for (let tx = lx0; tx <= lx1; tx++) {
+        candidates.push({ x: tx, y: ty, d: (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy) });
+      }
+    }
+    candidates.sort((a, b) => a.d - b.d);
+    return { needsTiles, candidates };
+  }
+
+  function drawLightboxCanvasTiles() {
+    const ctx = getLightbox2dContext();
+    if (!ctx) return false;
+    if (!lb.naturalW || !lb.naturalH) return true;
+    const g = lbViewGeometry();
+    const dpr = Math.max(1, Math.min(2, Number(window.devicePixelRatio) || 1));
+    const cw = Math.max(1, Math.round(g.vw * dpr));
+    const ch = Math.max(1, Math.round(g.vh * dpr));
+    if (ui.lbCanvas.width !== cw) ui.lbCanvas.width = cw;
+    if (ui.lbCanvas.height !== ch) ui.lbCanvas.height = ch;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, g.vw, g.vh);
+    const s = lb.scale || 1;
+    const imgW = lb.naturalW * s;
+    const imgH = lb.naturalH * s;
+    const left = g.vw / 2 + lb.x - imgW / 2;
+    const top = g.vh / 2 + lb.y - imgH / 2;
+    const alpha = lb.alpha;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    if (lb.baseImage) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      if (lb.placeholderBlur) {
+        const blurPx = Math.max(7, Math.min(24, imgW / 90));
+        const padX = imgW * 0.025;
+        const padY = imgH * 0.025;
+        ctx.filter = `blur(${blurPx}px)`;
+        ctx.drawImage(lb.baseImage, left - padX, top - padY, imgW + padX * 2, imgH + padY * 2);
+      } else {
+        ctx.drawImage(lb.baseImage, left, top, imgW, imgH);
+      }
+      ctx.restore();
+    }
+    const strength = lightboxTileLayerStrength();
+    const meta = strength > 0.001 ? lbTiles.meta : null;
+    if (meta && meta.cols && meta.rows && meta.dec_w && meta.dec_h) {
+      const range = lightboxTileGridRange(meta, s, lb.x, lb.y, g);
+      if (range) {
+        for (let ty = range.y0; ty <= range.y1; ty++) {
+          for (let tx = range.x0; tx <= range.x1; tx++) {
+            const memKey = lbTileMemKey(tx, ty);
+            const rec = lbTiles.canvasBitmaps.get(memKey);
+            if (!rec) continue;
+            rec.lastUsed = nowMs();
+            const r = lightboxTileCanvasRect(meta, tx, ty, imgW, imgH, left, top);
+            ctx.globalAlpha = Math.max(0, Math.min(1, alpha * strength * lightboxTileFade(memKey)));
+            ctx.drawImage(rec.bitmap, r.x, r.y, r.w, r.h);
+          }
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+    ui.lbCanvas.hidden = false;
+    ui.lbCanvas.classList.add("is-visible");
+    return true;
+  }
+
+  function lightboxTileInMemory(tx, ty) {
+    const memKey = lbTileMemKey(tx, ty);
+    if (gpuLb.isEnabled() && !lb.forceImg) return !!gpuLb.get(lightboxTileGpuKey(memKey));
+    return lbTiles.canvasBitmaps.has(memKey);
+  }
+
+  function trimCanvasTileMemory() {
+    while (lbTiles.canvasBytes > CANVAS_TILE_BUDGET && lbTiles.canvasBitmaps.size > 1) {
+      let oldestKey = null;
+      let oldest = null;
+      for (const [key, rec] of lbTiles.canvasBitmaps) {
+        if (!oldest || rec.lastUsed < oldest.lastUsed) { oldest = rec; oldestKey = key; }
+      }
+      if (!oldestKey) break;
+      lbTiles.canvasBytes = Math.max(0, lbTiles.canvasBytes - oldest.bytes);
+      lbTiles.canvasBitmaps.delete(oldestKey);
+      try { oldest.bitmap.close(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function commitLightboxTile(task) {
+    if (task.epoch !== lbTiles.epoch || !lb.tileMode || lb.baseFull) return false;
+    const bmp = task.bitmap;
+    if (!bmp) return false;
+    const memKey = lbTileMemKey(task.tx, task.ty);
+    if (gpuLb.isEnabled() && !lb.forceImg) {
+      const entry = gpuLb.put(lightboxTileGpuKey(memKey), bmp, bmp.width, bmp.height);
+      if (!entry) return false;
+      lbTiles.arrived.set(memKey, nowMs());
+      recordBench("tile-upload", nowMs() - task.t0, { ok: true, tiles: 1 });
+      drawLightbox();
+      scheduleLightboxTileFade();
+      updateLightboxTileLoadingUI();
+      return true;
+    }
+    if (!getLightbox2dContext()) return false;
+    const old = lbTiles.canvasBitmaps.get(memKey);
+    if (old) {
+      lbTiles.canvasBytes = Math.max(0, lbTiles.canvasBytes - old.bytes);
+      try { old.bitmap.close(); } catch (_) { /* ignore */ }
+    }
+    const bytes = Math.max(0, bmp.width * bmp.height * 4);
+    lbTiles.canvasBitmaps.set(memKey, { bitmap: bmp, bytes, lastUsed: nowMs() });
+    lbTiles.canvasBytes += bytes;
+    task.bitmap = null;
+    trimCanvasTileMemory();
+    lbTiles.arrived.set(memKey, nowMs());
+    recordBench("tile-decode", nowMs() - task.t0, { ok: true, tiles: 1 });
+    drawLightbox();
+    scheduleLightboxTileFade();
+    updateLightboxTileLoadingUI();
+    return true;
+  }
+
+  function drainLightboxTileUploads() {
+    if (lbTiles.uploadRaf) return;
+    const run = () => {
+      lbTiles.uploadRaf = 0;
+      let done = 0;
+      while (lbTiles.uploadQueue.length && done < 2) {
+        const task = lbTiles.uploadQueue.shift();
+        done++;
+        try {
+          if (task.epoch === lbTiles.epoch) {
+            const ok = commitLightboxTile(task);
+            if (!ok) lbTiles.missing.add(task.key);
+          }
+        } finally {
+          lbTiles.pending.delete(task.key);
+          if (task.bitmap) { try { task.bitmap.close(); } catch (_) { /* ignore */ } }
+        }
+      }
+      if (lbTiles.uploadQueue.length) lbTiles.uploadRaf = requestAnimationFrame(run);
+      else scheduleLightboxTileUpdate(0);
+      updateLightboxTileLoadingUI();
+    };
+    lbTiles.uploadRaf = requestAnimationFrame(run);
+  }
+
+  function startLightboxTileLoad(tx, ty, epoch, sourceKey) {
+    const key = `${sourceKey}|${tx}_${ty}`;
+    lbTiles.pending.add(key);
+    updateLightboxTileLoadingUI();
+    const t0 = nowMs();
+    (async () => {
+      let bmp = null;
+      let queued = false;
+      try {
+        const rec = await tileGetTileRec(sourceKey, tx, ty);
+        if (epoch !== lbTiles.epoch) return;
+        if (!rec || !rec.blob) {
+          if (lbTiles.tiffBands) requestTileBand(ty, epoch, sourceKey);
+          else lbTiles.missing.add(key);
+          return;
+        }
+        bmp = await createImageBitmap(rec.blob);
+        if (epoch !== lbTiles.epoch) return;
+        lbTiles.uploadQueue.push({
+          epoch, tx, ty, key, bitmap: bmp, t0,
+        });
+        queued = true;
+        bmp = null;
+        drainLightboxTileUploads();
+      } catch (err) {
+        if (epoch === lbTiles.epoch) lbTiles.missing.add(key);
+        recordBench("tile-load-error", nowMs() - t0, { ok: false });
+      } finally {
+        if (bmp) { try { bmp.close(); } catch (_) { /* ignore */ } }
+        if (!queued) {
+          lbTiles.pending.delete(key);
+          scheduleLightboxTileUpdate(20);
+          updateLightboxTileLoadingUI();
+        }
+      }
+    })();
+  }
+
+  function lightboxNeedsTiles() {
+    const scale = lb.tscale || lb.scale || 1;
+    return lightboxTileLayerStrengthAt(scale, lb.tx || 0, lb.ty || 0) > 0.001;
+  }
+
+  function updateLightboxTiles() {
+    if (!lb.open || !lb.tileMode || lb.baseFull || !lbTiles.sourceKey) {
+      updateLightboxTileLoadingUI();
+      return;
+    }
+    if (!lbTiles.meta) {
+      if (lbTiles.metaLoading) { updateLightboxTileLoadingUI(); return; }
+      if (lbTiles.tiffBands) {
+        if (lbTiles.bandNeedsSessionMeta) {
+          if (!lbTiles.bandComplete && !lbTiles.failed && lightboxNeedsTiles()) {
+            ensureTiffTileOpen(lbTiles.epoch, lbTiles.sourceKey).catch(() => {
+              lbTiles.failed = true;
+              updateLightboxTileLoadingUI();
+            });
+          }
+          updateLightboxTileLoadingUI();
+          return;
+        }
+        seedTiffTileMeta();
+      } else {
+        if (lightboxNeedsTiles() && !lbTiles.building && !lbTiles.failed) {
+          const item = lightboxItem();
+          if (item) ensureTileBuild(item, "orig", lb.loadToken, lbTiles.sourceKey);
+        }
+        updateLightboxTileLoadingUI();
+        return;
+      }
+    }
+    const plan = computeLightboxTilePlan();
+    if (!plan || !plan.needsTiles) {
+      updateLightboxTileLoadingUI();
+      return;
+    }
+    const epoch = lbTiles.epoch;
+    const sourceKey = lbTiles.sourceKey;
+    for (const c of plan.candidates) {
+      if (lbTiles.pending.size >= 6) break;
+      const key = `${sourceKey}|${c.x}_${c.y}`;
+      if (lbTiles.tiffBands && (lbTiles.bandRows.has(c.y) || lbTiles.bandFailedRows.has(c.y))) continue;
+      if (lbTiles.pending.has(key) || lbTiles.missing.has(key)) continue;
+      if (lightboxTileInMemory(c.x, c.y)) continue;
+      startLightboxTileLoad(c.x, c.y, epoch, sourceKey);
+    }
+    updateLightboxTileLoadingUI();
+  }
+
+  function scheduleLightboxTileUpdate(delay = 35) {
+    if (!lb.open || !lb.tileMode || lb.baseFull) return;
+    if (lbTiles.prefetchTimer) {
+      if (delay > 0) return;
+      clearTimeout(lbTiles.prefetchTimer);
+      lbTiles.prefetchTimer = 0;
+      updateLightboxTiles();
+      return;
+    }
+    lbTiles.prefetchTimer = setTimeout(() => {
+      lbTiles.prefetchTimer = 0;
+      updateLightboxTiles();
+    }, Math.max(0, delay));
+  }
+
+  function ensureTileBuild(item, src, token, sourceKey) {
+    if (!item || lbTiles.building || lbTiles.meta) return;
+    const epoch = lbTiles.epoch;
+    const tag = `tiles|${epoch}|${sourceKey}`;
+    const t0 = nowMs();
+    lbTiles.building = true;
+    updateLightboxTileLoadingUI();
+    const job = tileBuildChain.catch(() => null).then(async () => {
+      if (epoch !== lbTiles.epoch || !lb.open || sourceKey !== lbTiles.sourceKey) return null;
+      const file = await lightboxSourceFile(item, src);
+      if (!file) throw new Error(t("无法解码此图片"));
+      if (epoch !== lbTiles.epoch) return null;
+      const reply = await thumbPool.requestTiles(
+        file,
+        { tileSize: TILE_SIZE, quality: TILE_QUALITY },
+        item.meta,
+        tag
+      );
+      if (!reply || !reply.meta || !reply.meta.ok) {
+        throw new Error((reply && reply.meta && reply.meta.error) || t("无法生成瓦片"));
+      }
+      await tilePutBundle(sourceKey, reply.meta, reply.payload);
+      return reply.meta;
+    });
+    tileBuildChain = job.catch(() => null);
+    job.then((meta) => {
+      if (epoch !== lbTiles.epoch) return;
+      lbTiles.building = false;
+      if (meta) {
+        lbTiles.meta = meta;
+        lbTiles.failed = false;
+        lbTiles.missing.clear();
+        recordBench("tile-build", nowMs() - t0, {
+          ok: true,
+          tiles: Array.isArray(meta.tiles) ? meta.tiles.length : 0,
+        });
+        scheduleLightboxTileUpdate(0);
+      }
+      updateLightboxTileLoadingUI();
+    }).catch((err) => {
+      if (epoch !== lbTiles.epoch) return;
+      lbTiles.building = false;
+      if (err && err.name === "AbortError") { updateLightboxTileLoadingUI(); return; }
+      lbTiles.failed = true;
+      recordBench("tile-build", nowMs() - t0, { ok: false });
+      updateLightboxTileLoadingUI();
+    });
+  }
+
+  function seedTiffTileMeta() {
+    if (lbTiles.meta) return;
+    const w = Math.max(1, lb.naturalW || 1);
+    const h = Math.max(1, lb.naturalH || 1);
+    lbTiles.meta = {
+      ok: true,
+      format: "tiles",
+      tile: TILE_SIZE,
+      src_w: w,
+      src_h: h,
+      dec_w: w,
+      dec_h: h,
+      cols: Math.max(1, Math.ceil(w / TILE_SIZE)),
+      rows: Math.max(1, Math.ceil(h / TILE_SIZE)),
+      alpha: false,
+      codec: "jpeg",
+      mime: "image/jpeg",
+      tiles: [],
+      partial: true,
+    };
+  }
+
+  function lightboxViewportCenterTileRow() {
+    const meta = lbTiles.meta;
+    if (!meta) return 0;
+    const g = lbViewGeometry();
+    const s = lb.tscale || lb.scale || 1;
+    const range = lightboxTileGridRange(meta, s, lb.tx || 0, lb.ty || 0, g);
+    if (!range) return 0;
+    return Math.floor((range.y0 + range.y1) / 2);
+  }
+
+  function prioritizeTileBandQueue() {
+    if (lbTiles.bandQueue.length < 2) return;
+    const cy = lightboxViewportCenterTileRow();
+    lbTiles.bandQueue.sort((a, b) => Math.abs(a - cy) - Math.abs(b - cy));
+  }
+
+  function ensureTiffTileOpen(epoch, sourceKey) {
+    if (lbTiles.bandOpened && lbTiles.bandOpenedKey === sourceKey && lbTiles.bandOpenedEpoch === epoch) {
+      return Promise.resolve();
+    }
+    if (lbTiles.bandOpening && lbTiles.bandOpeningKey === sourceKey && lbTiles.bandOpeningEpoch === epoch) {
+      return lbTiles.bandOpening;
+    }
+    const p = (async () => {
+      const item = lightboxItem();
+      if (!item) throw new Error(t("无法解码此图片"));
+      const file = await lightboxSourceFile(item, "orig");
+      if (!file) throw new Error(t("无法解码此图片"));
+      if (epoch !== lbTiles.epoch) {
+        const err = new Error(t("操作已中断"));
+        err.name = "AbortError";
+        throw err;
+      }
+      const reply = await tileWorker.open(file, { tileSize: TILE_SIZE, quality: TILE_QUALITY }, sourceKey);
+      if (epoch !== lbTiles.epoch) return;
+      const sm = reply && reply.meta;
+      if (sm && sm.ok && sm.format === "tiles" && sm.cols && sm.rows && sm.dec_w && sm.dec_h) {
+        if (!lbTiles.meta) {
+          lbTiles.meta = {
+            ok: true, format: "tiles", tile: sm.tile, src_w: sm.src_w, src_h: sm.src_h,
+            dec_w: sm.dec_w, dec_h: sm.dec_h, cols: sm.cols, rows: sm.rows,
+            alpha: !!sm.alpha, codec: sm.codec, mime: sm.mime, tiles: [], partial: true,
+          };
+        } else {
+          lbTiles.meta.cols = sm.cols;
+          lbTiles.meta.rows = sm.rows;
+          lbTiles.meta.dec_w = sm.dec_w;
+          lbTiles.meta.dec_h = sm.dec_h;
+          lbTiles.meta.tile = sm.tile;
+          lbTiles.meta.codec = sm.codec;
+          lbTiles.meta.alpha = !!sm.alpha;
+          lbTiles.meta.mime = sm.mime;
+        }
+      }
+      lbTiles.bandOpened = true;
+      lbTiles.bandOpenedKey = sourceKey;
+      lbTiles.bandOpenedEpoch = epoch;
+      scheduleLightboxTileUpdate(0);
+    })();
+    lbTiles.bandOpening = p;
+    lbTiles.bandOpeningKey = sourceKey;
+    lbTiles.bandOpeningEpoch = epoch;
+    p.catch(() => {}).finally(() => {
+      if (lbTiles.bandOpening === p) lbTiles.bandOpening = null;
+    });
+    return p;
+  }
+
+  function warmTiffTileSession(token, epoch, sourceKey) {
+    if (!lbTiles.tiffBands || lbTiles.warmTimer) return;
+    lbTiles.warmTimer = setTimeout(() => {
+      lbTiles.warmTimer = 0;
+      if (!lb.open || token !== lb.loadToken || epoch !== lbTiles.epoch) return;
+      if (!lbTiles.tiffBands) return;
+      ensureTiffTileOpen(epoch, sourceKey).catch(() => { /* warmup is best-effort */ });
+    }, lbTiles.bandNeedsSessionMeta ? 350 : 700);
+  }
+
+  function requestTileBand(ty, epoch, sourceKey) {
+    if (epoch !== lbTiles.epoch || lbTiles.bandComplete) return;
+    if (lbTiles.bandRows.has(ty) || lbTiles.bandFailedRows.has(ty)) return;
+    lbTiles.bandRows.add(ty);
+    lbTiles.bandQueue.push(ty);
+    prioritizeTileBandQueue();
+    updateLightboxTileLoadingUI();
+    pumpTileBands(epoch, sourceKey);
+  }
+
+  async function pumpTileBands(epoch, sourceKey) {
+    if (lbTiles.bandRunning) return;
+    if (epoch !== lbTiles.epoch) return;
+    if (!lbTiles.bandQueue.length) return;
+    lbTiles.bandRunning = true;
+    try {
+      while (lbTiles.bandQueue.length && epoch === lbTiles.epoch) {
+        if (!(lbTiles.bandOpened && lbTiles.bandOpenedKey === sourceKey && lbTiles.bandOpenedEpoch === epoch)) {
+          await ensureTiffTileOpen(epoch, sourceKey);
+          if (epoch !== lbTiles.epoch) return;
+        }
+        prioritizeTileBandQueue();
+        const ty = lbTiles.bandQueue.shift();
+        if (!lbTiles.bandRows.has(ty)) continue;
+        try {
+          const t0 = nowMs();
+          const reply = await tileWorker.band(ty, ty + 1);
+          if (epoch !== lbTiles.epoch) return;
+          const meta = reply && reply.meta;
+          if (!meta || !meta.ok) throw new Error((meta && meta.error) || t("无法生成瓦片"));
+          const storeMeta = { ...meta, partial: true, complete: false };
+          await tilePutBundle(sourceKey, storeMeta, reply.payload);
+          if (epoch !== lbTiles.epoch) return;
+          if (lbTiles.meta) {
+            lbTiles.meta.cols = meta.cols;
+            lbTiles.meta.rows = meta.rows;
+            lbTiles.meta.dec_w = meta.dec_w;
+            lbTiles.meta.dec_h = meta.dec_h;
+            lbTiles.meta.tile = meta.tile;
+            lbTiles.meta.codec = meta.codec;
+            lbTiles.meta.alpha = !!meta.alpha;
+            lbTiles.meta.mime = meta.mime;
+          } else {
+            lbTiles.meta = meta;
+          }
+          lbTiles.bandRows.delete(ty);
+          const bandTiles = Array.isArray(meta.tiles) ? meta.tiles.length : 0;
+          if (bandTiles >= Math.max(1, (meta.cols || 0) * (meta.rows || 0))) {
+            // Orientation/layout fallback returned the complete bundle.
+            lbTiles.bandComplete = true;
+            for (const row of lbTiles.bandQueue) lbTiles.bandRows.delete(row);
+            lbTiles.bandQueue.length = 0;
+          }
+          recordBench("tile-band", nowMs() - t0, {
+            ok: true,
+            tiles: bandTiles,
+          });
+          scheduleLightboxTileUpdate(0);
+        } catch (err) {
+          if (epoch !== lbTiles.epoch) return;
+          lbTiles.bandRows.delete(ty);
+          lbTiles.bandFailedRows.add(ty);
+          recordBench("tile-band", 0, { ok: false });
+        }
+        updateLightboxTileLoadingUI();
+      }
+    } catch (err) {
+      if (epoch === lbTiles.epoch) {
+        for (const ty of lbTiles.bandQueue) {
+          lbTiles.bandRows.delete(ty);
+          lbTiles.bandFailedRows.add(ty);
+        }
+        lbTiles.bandQueue.length = 0;
+        recordBench("tile-band-open", 0, { ok: false });
+        updateLightboxTileLoadingUI();
+      }
+    } finally {
+      if (epoch === lbTiles.epoch) {
+        lbTiles.bandRunning = false;
+        if (lbTiles.bandQueue.length) pumpTileBands(epoch, sourceKey);
+        updateLightboxTileLoadingUI();
+      }
+    }
+  }
+
+  function loadLightboxTileMeta(sourceKey, token, epoch) {
+    if (!lb.tileMode || lb.baseFull || !sourceKey) return;
+    lbTiles.metaLoading = true;
+    updateLightboxTileLoadingUI();
+    tileGetMeta(sourceKey).then((meta) => {
+      if (token !== lb.loadToken || epoch !== lbTiles.epoch) return;
+      lbTiles.metaLoading = false;
+      if (meta && meta.cols && meta.rows && meta.dec_w && meta.dec_h) {
+        lbTiles.meta = meta;
+        lbTiles.failed = false;
+        scheduleLightboxTileUpdate(0);
+      } else if (lightboxNeedsTiles()) {
+        scheduleLightboxTileUpdate(0);
+      }
+      updateLightboxTileLoadingUI();
+    }).catch(() => {
+      if (token !== lb.loadToken || epoch !== lbTiles.epoch) return;
+      lbTiles.metaLoading = false;
+      if (lightboxNeedsTiles()) scheduleLightboxTileUpdate(0);
+      updateLightboxTileLoadingUI();
+    });
+  }
+
+  async function makeBlurredBitmap(bitmap, radius) {
+    try {
+      if (!bitmap || typeof OffscreenCanvas === "undefined") return null;
+      const w = bitmap.width || 0;
+      const h = bitmap.height || 0;
+      if (!w || !h) return null;
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.filter = `blur(${Math.max(3, Math.min(24, Number(radius) || 8))}px)`;
+      const ox = Math.max(1, Math.round(w * 0.05));
+      const oy = Math.max(1, Math.round(h * 0.05));
+      ctx.drawImage(bitmap, -ox, -oy, w + ox * 2, h + oy * 2);
+      if (typeof createImageBitmap === "function") return await createImageBitmap(canvas);
+    } catch (_) { /* fall back to the unblurred bitmap */ }
+    return null;
+  }
+
+  async function requestLightboxBaseBlob(file, item, box) {
+    let lastErr = null;
+    for (const fmt of ["webp", "png"]) {
+      try {
+        const reply = await thumbPool.requestPreview(file, box.w, box.h, fmt, [255, 255, 255], item.meta);
+        if (reply && reply.blob) return reply;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
+    return null;
+  }
+
+  async function loadLightboxBaseGpu(item, src, token, dims) {
+    const sourceKey = tileSourceKey(item, src);
+    lbTiles.sourceKey = sourceKey;
+    const epoch = lbTiles.epoch;
+    const box = lightboxBaseBox(dims);
+    lb.baseBox = box;
+    lb.baseW = box.w;
+    lb.baseH = box.h;
+    const baseKey = gpuKey(item, src, "base");
+    const previewKey = gpuKey(item, src, "preview");
+    const thumbKey = gpuKey(item, src, "thumb");
+
+    const existingBase = gpuLb.get(baseKey);
+    if (existingBase) {
+      gpuUseTexture(existingBase, baseKey);
+      loadLightboxTileMeta(sourceKey, token, epoch);
+      scheduleLightboxTileUpdate(0);
+      return true;
+    }
+    const previewEntry = gpuLb.get(previewKey);
+    const thumbEntry = gpuLb.get(thumbKey);
+    if (item.thumbUrl) {
+      try {
+        const blob = await fetch(item.thumbUrl).then((r) => r.blob());
+        if (token !== lb.loadToken) return true;
+        const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+        if (token !== lb.loadToken) { try { bmp.close(); } catch (_) { /* ignore */ } return true; }
+        const radius = Math.max(4, Math.min(18, Math.min(bmp.width || 1, bmp.height || 1) / 18));
+        const blurred = await makeBlurredBitmap(bmp, radius);
+        if (token !== lb.loadToken) {
+          try { bmp.close(); } catch (_) { /* ignore */ }
+          if (blurred) { try { blurred.close(); } catch (_) { /* ignore */ } }
+          return true;
+        }
+        if (blurred) {
+          try { bmp.close(); } catch (_) { /* ignore */ }
+          lb.placeholderBlur = true;
+          gpuSetStage(blurred, thumbKey + "|blur", false);
+        } else {
+          gpuSetStage(bmp, thumbKey, false);
+        }
+      } catch (_) { /* thumbnail is only a first approximation */ }
+    }
+    if (!lb.gpuTexture) {
+      if (previewEntry) gpuUseTexture(previewEntry, previewKey);
+      else if (thumbEntry) gpuUseTexture(thumbEntry, thumbKey);
+    }
+
+    const file = await lightboxSourceFile(item, src);
+    if (token !== lb.loadToken) return true;
+    if (!file) {
+      if (lb.gpuTexture) setLightboxBaseLoading(false);
+      return !!lb.gpuTexture;
+    }
+    let blob = null;
+    try { blob = await tileGetBase(sourceKey, box.w, box.h); } catch (_) { blob = null; }
+    if (token !== lb.loadToken) return true;
+    if (!blob) {
+      try {
+        const reply = await requestLightboxBaseBlob(file, item, box);
+        if (token !== lb.loadToken) return true;
+        if (!reply || !reply.blob) throw new Error(t("无法生成预览"));
+        blob = reply.blob;
+        tilePutBase(sourceKey, box.w, box.h, blob).catch(() => { /* best effort */ });
+      } catch (err) {
+        if (lb.placeholderBlur) return false;
+        return !!lb.gpuTexture;
+      }
+    }
+    let bm = null;
+    try {
+      bm = await createImageBitmap(blob);
+    } catch (_) {
+      if (lb.placeholderBlur) return false;
+      return !!lb.gpuTexture;
+    }
+    if (token !== lb.loadToken) { try { bm.close(); } catch (_) { /* ignore */ } return true; }
+    const hadPreview = !!lb.gpuTexture;
+    const baseEntry = gpuLb.put(baseKey, bm, bm.width, bm.height);
+    const bw = bm.width;
+    const bh = bm.height;
+    try { bm.close(); } catch (_) { /* ignore */ }
+    if (!baseEntry) {
+      if (lb.placeholderBlur) return false;
+      return !!lb.gpuTexture;
+    }
+    lb.baseW = bw;
+    lb.baseH = bh;
+    gpuUseTexture(baseEntry, baseKey);
+    if (hadPreview) {
+      lb.alpha = Math.max(0.35, Math.min(1, lb.alpha || 0.35));
+      lb.talpha = 1;
+      lbStartAnim(190);
+    }
+    loadLightboxTileMeta(sourceKey, token, epoch);
+    scheduleLightboxTileUpdate(0);
+    warmTiffTileSession(token, epoch, sourceKey);
+    return true;
+  }
+
+  async function loadLightboxBaseCanvas(item, src, token, dims) {
+    const ctx = getLightbox2dContext();
+    if (!ctx) return false;
+    const sourceKey = tileSourceKey(item, src);
+    lbTiles.sourceKey = sourceKey;
+    const epoch = lbTiles.epoch;
+    const box = lightboxBaseBox(dims);
+    lb.baseBox = box;
+    lb.baseW = box.w;
+    lb.baseH = box.h;
+    const file = await lightboxSourceFile(item, src);
+    if (token !== lb.loadToken) return true;
+    if (!file) {
+      showLightboxPlaceholder(t("无法解码此图片"));
+      return true;
+    }
+    let blob = null;
+    try { blob = await tileGetBase(sourceKey, box.w, box.h); } catch (_) { blob = null; }
+    if (token !== lb.loadToken) return true;
+    if (!blob) {
+      // Use the already loaded grid thumbnail as a soft blurred placeholder
+      // while the full base preview decodes.
+      if (item.thumbUrl) {
+        try {
+          const thumbBlob = await fetch(item.thumbUrl).then((r) => r.blob());
+          if (token !== lb.loadToken) return true;
+          const thumbBmp = await createImageBitmap(thumbBlob);
+          if (token !== lb.loadToken) { try { thumbBmp.close(); } catch (_) { /* ignore */ } return true; }
+          if (!lb.baseImage) {
+            clearLightboxBaseImage();
+            lb.baseImage = thumbBmp;
+            lb.placeholderBlur = true;
+            lb.hasImage = true;
+            lb.alpha = lb.talpha = 1;
+            ui.lbCanvas.hidden = false;
+            ui.lbCanvas.classList.add("is-visible");
+            ui.lbImg.hidden = true;
+            layoutLightbox(true);
+          } else {
+            try { thumbBmp.close(); } catch (_) { /* ignore */ }
+          }
+        } catch (_) { /* blurred placeholder is best-effort */ }
+      }
+      try {
+        const reply = await requestLightboxBaseBlob(file, item, box);
+        if (token !== lb.loadToken) return true;
+        if (!reply || !reply.blob) throw new Error(t("无法生成预览"));
+        blob = reply.blob;
+        tilePutBase(sourceKey, box.w, box.h, blob).catch(() => { /* best effort */ });
+      } catch (err) {
+        return false;
+      }
+    }
+    let bm = null;
+    try {
+      bm = await createImageBitmap(blob);
+    } catch (_) {
+      return false;
+    }
+    if (token !== lb.loadToken) { try { bm.close(); } catch (_) { /* ignore */ } return true; }
+    const hadPlaceholder = lb.placeholderBlur;
+    clearLightboxBaseImage();
+    lb.baseImage = bm;
+    lb.placeholderBlur = false;
+    lb.baseW = bm.width || box.w;
+    lb.baseH = bm.height || box.h;
+    ui.lbCanvas.hidden = false;
+    ui.lbCanvas.classList.add("is-visible");
+    ui.lbImg.hidden = true;
+    setLightboxBaseLoading(false);
+    ui.lbPlaceholder.hidden = true;
+    lb.hasImage = true;
+    lb.alpha = lb.talpha = 1;
+    if (hadPlaceholder) drawLightbox();
+    else layoutLightbox(true);
+    loadLightboxTileMeta(sourceKey, token, epoch);
+    scheduleLightboxTileUpdate(0);
+    warmTiffTileSession(token, epoch, sourceKey);
+    return true;
+  }
+
   function lbHasImage() {
     if (!lb.open || !lb.hasImage) return false;
-    return gpuLb.isEnabled() ? !!lb.gpuTexture : !ui.lbImg.hidden;
+    if (lb.tileMode && !lb.baseFull) {
+      return !!(lb.gpuTexture || lb.baseImage || !ui.lbImg.hidden);
+    }
+    return gpuLb.isEnabled() && !lb.forceImg ? !!lb.gpuTexture : !ui.lbImg.hidden;
   }
 
   // Shared geometry for CSS fallback and the WebGPU quad: image centre in
@@ -4194,17 +6009,47 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
 
   function drawLightbox() {
     if (!lb.open) return;
-    if (gpuLb.isEnabled()) {
+    if (gpuLb.isEnabled() && !lb.forceImg) {
       const g = lbViewGeometry();
       gpuLb.resize(g.vw, g.vh, window.devicePixelRatio || 1);
+      if (lb.tileMode && !lb.baseFull) {
+        const layers = [];
+        if (lb.gpuTexture) layers.push({ entry: lb.gpuTexture, rect: g.ndc, alpha: lb.alpha });
+        const strength = lightboxTileLayerStrength();
+        const meta = strength > 0.001 ? lbTiles.meta : null;
+        if (meta && meta.cols && meta.rows && meta.dec_w && meta.dec_h) {
+          const range = lightboxTileGridRange(meta, lb.scale || 1, lb.x, lb.y, g);
+          if (range) {
+            for (let ty = range.y0; ty <= range.y1; ty++) {
+              for (let tx = range.x0; tx <= range.x1; tx++) {
+                const memKey = lbTileMemKey(tx, ty);
+                const entry = gpuLb.get(lightboxTileGpuKey(memKey));
+                if (!entry) continue;
+                layers.push({
+                  entry,
+                  rect: lightboxTileNdcRect(meta, tx, ty, g),
+                  alpha: lb.alpha * strength * lightboxTileFade(memKey),
+                });
+              }
+            }
+          }
+        }
+        gpuLb.renderLayers(layers);
+        scheduleLightboxTileUpdate();
+        return;
+      }
       gpuLb.render(lb.gpuTexture, g.ndc, lb.alpha);
-    } else {
-      const img = ui.lbImg;
-      img.style.width = `${lb.naturalW}px`;
-      img.style.height = `${lb.naturalH}px`;
-      img.style.transform = `translate(calc(-50% + ${lb.x}px), calc(-50% + ${lb.y}px)) scale(${lb.scale || 1})`;
-      img.style.opacity = String(lb.alpha);
+      return;
     }
+    if (lb.tileMode && !lb.baseFull && drawLightboxCanvasTiles()) {
+      scheduleLightboxTileUpdate();
+      return;
+    }
+    const img = ui.lbImg;
+    img.style.width = `${lb.naturalW}px`;
+    img.style.height = `${lb.naturalH}px`;
+    img.style.transform = `translate(calc(-50% + ${lb.x}px), calc(-50% + ${lb.y}px)) scale(${lb.scale || 1})`;
+    img.style.opacity = String(lb.alpha);
     // Labels intentionally track the target, not each interpolated frame.
   }
 
@@ -4352,12 +6197,23 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     setLightboxScale(1, 0, 0, "free", 210);
     lb.tx = 0;
     lb.ty = 0;
+    const tiled = lb.tileMode && !lb.baseFull;
+    if (tiled) {
+      // Large images render 100% from the tile ring over the base texture;
+      // never reload them through the full-resolution <img> fallback.
+      scheduleLightboxTileUpdate(0);
+      return;
+    }
     // A preview texture (or no texture yet) zoomed to 100% is not the
     // original. Do not require lb.gpuTexture here: switching images can put
     // us in the window before the first texture arrives, and that used to
     // leave a blurry preview at 100% once it finally showed up.
     if (gpuLb.isEnabled() && !lb.forceImg && !/\|full$/.test(lb.gpuKey || "")) {
-      toast(t("当前不是全分辨率纹理，100% 改用原图显示"), "info", 2600);
+      const item = lightboxItem();
+      const isTiff = !!(item && item.meta && item.meta.format === "tiff");
+      toast(isTiff
+        ? t("当前不是全分辨率纹理，100% 使用高分辨率预览")
+        : t("当前不是全分辨率纹理，100% 改用原图显示"), "info", 2600);
       lb.forceImg = true;
       lb.afterLoadActual = true;
       loadLightboxImage();
@@ -4367,12 +6223,18 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   function showLightboxPlaceholder(text) {
     ui.lbImg.hidden = true;
     try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    clearLightboxBaseImage();
+    ui.lbCanvas.hidden = true;
+    ui.lbCanvas.classList.remove("is-visible");
     lb.gpuTexture = null;
+    try { gpuLb.setPinned(null); } catch (_) { /* ignore */ }
     lb.hasImage = false;
     lb.alpha = lb.talpha = 0;
     lbStopAnim();
     lbUpdateLabels(lb.tscale || 1, lb.zoomMode || "fit");
-    ui.lbSpinner.hidden = true;
+    setLightboxBaseLoading(false);
+    lbTiles.visibleLoading = false;
+    if (ui.lbTileLoading) ui.lbTileLoading.hidden = true;
     ui.lbPlaceholder.hidden = false;
     ui.lbPlaceholder.textContent = text;
   }
@@ -4471,8 +6333,13 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     lb.presentedKey = lb.renderKey;
     lb.gpuTexture = entry;
     lb.gpuKey = key;
+    try { gpuLb.setPinned(key); } catch (_) { /* ignore */ }
     lb.hasImage = true;
-    ui.lbSpinner.hidden = true;
+    const isBaseKey = /\|(base|full)$/.test(key || "");
+    // Large tile-mode images keep the base loading spinner + blurred thumbnail
+    // placeholder until the actual base preview is ready.
+    if (!(lb.tileMode && !lb.baseFull) || isBaseKey) setLightboxBaseLoading(false);
+    if (isBaseKey) lb.placeholderBlur = false;
     ui.lbPlaceholder.hidden = true;
     gpuLb.show();
     if (first) {
@@ -4514,7 +6381,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       const box = gpuPreviewBox(dims.w, dims.h);
       lightboxSourceFile(neighbour, src).then((file) => {
         if (!file || !gpuLb.isEnabled()) return null;
-        return thumbPool.requestDecode(file, box.w, box.h);
+        return thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? neighbour.meta : null);
       }).then((r) => {
         if (!r) return;
         try { gpuLb.put(key, r.bitmap, r.width, r.height); } catch (_) { /* ignore */ }
@@ -4560,12 +6427,15 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
 
     const file = await lightboxSourceFile(item, src);
     if (token !== lb.loadToken) return false;
-    if (!file) return !!lb.gpuTexture;
+    if (!file) {
+      if (lb.gpuTexture) setLightboxBaseLoading(false);
+      return !!lb.gpuTexture;
+    }
 
     if (!previewEntry) {
       const box = gpuPreviewBox(dims.w, dims.h);
       try {
-        const r = await thumbPool.requestDecode(file, box.w, box.h);
+        const r = await thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? item.meta : null);
         if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return false; }
         gpuSetStage(r.bitmap, previewKey, !!lb.gpuTexture);
       } catch (_) {
@@ -4580,7 +6450,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (dims.w <= gpuLb.maxTex() && dims.h <= gpuLb.maxTex()
       && dims.w * dims.h * 4 <= 256 * 1024 * 1024 && !gpuLb.get(fullKey)) {
       try {
-        const r = await thumbPool.requestDecode(file);
+        const r = await thumbPool.requestDecode(file, 0, 0, src === "orig" ? item.meta : null);
         if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return true; }
         gpuSetStage(r.bitmap, fullKey, true);
       } catch (_) { /* preview stays usable */ }
@@ -4591,19 +6461,27 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   async function loadLightboxImage() {
     const item = lightboxItem();
     const token = ++lb.loadToken;
+    resetLightboxTiles();
+    clearLightboxBaseImage();
     if (lb.url) { try { URL.revokeObjectURL(lb.url); } catch (_) { /* ignore */ } lb.url = null; }
     lbStopAnim();
     lb.gpuTexture = null;
+    try { gpuLb.setPinned(null); } catch (_) { /* ignore */ }
     lb.hasImage = false;
     lb.alpha = lb.talpha = 0;
     try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    ui.lbCanvas.hidden = true;
+    ui.lbCanvas.classList.remove("is-visible");
     ui.lbImg.hidden = true;
     ui.lbImg.onload = null;
     ui.lbImg.onerror = null;
     ui.lbImg.removeAttribute("src");
     ui.lbPlaceholder.hidden = true;
-    ui.lbSpinner.hidden = false;
-    if (!item) { ui.lbSpinner.hidden = true; return; }
+    lb.tileMode = false;
+    lb.baseFull = true;
+    lb.baseBox = null;
+    setLightboxBaseLoading(!!item);
+    if (!item) return;
 
     const src = lb.src === "out" ? "out" : "orig";
     const renderKey = `${item.id}|${src}`;
@@ -4617,26 +6495,47 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     const dims = lightboxDims(item, src);
     lb.naturalW = dims.w;
     lb.naturalH = dims.h;
-
-    // Formats the browser cannot decode (TIFF …) get an explicit placeholder
-    // instead of a failed <img> load.
-    if (src === "orig" && !NATIVE_IN.has(item.meta.format)) {
-      showLightboxPlaceholder(t("此格式无法在浏览器中预览（TIFF 等），可在检视窗查看信息。"));
-      return;
-    }
+    // Normal / small images keep the legacy full-resolution path (and its
+    // exact <img>/texture behaviour). Only large originals switch to the
+    // base + 1024px tile-ring pipeline.
+    const small = src !== "orig"
+      || dims.w * dims.h <= 8_000_000
+      || Math.max(dims.w, dims.h) <= 2560;
+    lb.baseFull = small;
+    lb.tileMode = !small;
+    const bandFmt = item.meta && item.meta.format;
+    lbTiles.tiffBands = !!(lb.tileMode && src === "orig" && (bandFmt === "tiff" || bandFmt === "jpeg"));
+    lbTiles.bandNeedsSessionMeta = !!(lbTiles.tiffBands && bandFmt === "jpeg");
+    lb.baseW = dims.w;
+    lb.baseH = dims.h;
 
     if (gpuLb.isEnabled() && !lb.forceImg) {
-      const ok = await gpuLoadImage(item, src, token, dims);
+      const ok = lb.tileMode
+        ? await loadLightboxBaseGpu(item, src, token, dims)
+        : await gpuLoadImage(item, src, token, dims);
+      if (token !== lb.loadToken) return;
       if (ok) return;
-      // GPU upload/decoding failed for this image: continue with the <img>
-      // fallback below so nothing is lost.
+      // GPU upload/decoding failed for this image: continue with the canvas
+      // tile renderer or the <img> fallback so nothing is lost.
       try { gpuLb.hide(); } catch (_) { /* ignore */ }
       lb.gpuTexture = null;
-      ui.lbSpinner.hidden = false;
+      setLightboxBaseLoading(true);
+    }
+
+    if (lb.tileMode) {
+      const ok = await loadLightboxBaseCanvas(item, src, token, dims);
+      if (token !== lb.loadToken) return;
+      if (ok) return;
+      lb.tileMode = false;
+      lb.hasImage = false;
+      clearLightboxBaseImage();
+      ui.lbCanvas.hidden = true;
+      ui.lbCanvas.classList.remove("is-visible");
     }
 
     let url = null;
     let file = null;
+    let origTiff = false;
     try {
       if (src === "out") {
         if (item.resultBlob) {
@@ -4650,7 +6549,8 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         file = item.file || (item.fileHandle ? await item.fileHandle.getFile() : null);
         if (file) {
           item.file = file;
-          url = URL.createObjectURL(file);
+          if (item.meta && item.meta.format === "tiff") origTiff = true;
+          else url = URL.createObjectURL(file);
         }
       }
     } catch (_) {
@@ -4660,8 +6560,31 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       if (url) { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }
       return;
     }
+    if (origTiff) {
+      if (!file) {
+        showLightboxPlaceholder(t("无法解码此图片"));
+        return;
+      }
+      try {
+        // Browsers cannot render TIFF in <img>: generate a WASM-rendered
+        // high-quality preview blob (capped at ~2048px) while keeping the
+        // lightbox geometry at the original oriented dimensions.
+        const cap = 2048;
+        const scale = Math.min(1, cap / Math.max(1, dims.w, dims.h));
+        const pw = Math.max(1, Math.round(dims.w * scale));
+        const ph = Math.max(1, Math.round(dims.h * scale));
+        const reply = await thumbPool.requestPreview(file, pw, ph, "png", [255, 255, 255], item.meta);
+        if (token !== lb.loadToken) return;
+        if (!reply || !reply.blob) throw new Error(t("无法生成预览"));
+        url = URL.createObjectURL(reply.blob);
+      } catch (err) {
+        if (token !== lb.loadToken) return;
+        showLightboxPlaceholder(friendlyError(err) || t("无法解码此图片"));
+        return;
+      }
+    }
     if (!url) {
-      showLightboxPlaceholder(src === "out" ? t("输出结果暂不可预览") : t("此格式无法在浏览器中预览（TIFF 等），可在检视窗查看信息。"));
+      showLightboxPlaceholder(src === "out" ? t("输出结果暂不可预览") : t("无法解码此图片"));
       return;
     }
 
@@ -4669,7 +6592,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     const img = ui.lbImg;
     img.onload = () => {
       if (token !== lb.loadToken) return;
-      ui.lbSpinner.hidden = true;
+      setLightboxBaseLoading(false);
       ui.lbPlaceholder.hidden = true;
       img.hidden = false;
       lb.hasImage = true;
@@ -4727,17 +6650,26 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     lb.itemId = null;
     lb.loadToken++;
     lbStopAnim();
+    resetLightboxTiles();
+    clearLightboxBaseImage();
     lb.gpuTexture = null;
+    try { gpuLb.setPinned(null); } catch (_) { /* ignore */ }
     lb.hasImage = false;
     lb.alpha = lb.talpha = 0;
+    lb.tileMode = false;
+    lb.baseFull = true;
     try { gpuLb.hide(); } catch (_) { /* ignore */ }
+    ui.lbCanvas.hidden = true;
+    ui.lbCanvas.classList.remove("is-visible");
     if (lb.url) { try { URL.revokeObjectURL(lb.url); } catch (_) { /* ignore */ } lb.url = null; }
     ui.lightbox.hidden = true;
     ui.lbImg.hidden = true;
     ui.lbImg.onload = null;
     ui.lbImg.onerror = null;
     ui.lbImg.removeAttribute("src");
-    ui.lbSpinner.hidden = true;
+    setLightboxBaseLoading(false);
+    lbTiles.visibleLoading = false;
+    if (ui.lbTileLoading) ui.lbTileLoading.hidden = true;
     ui.lbPlaceholder.hidden = true;
     ui.lbViewport.classList.remove("is-dragging");
     document.body.classList.remove("lb-open");
@@ -5319,6 +7251,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     pickUniqueName,
     workerClient,
     thumbPool,
+    tileWorker,
     openLightbox,
     closeLightbox,
     openSheet,
@@ -5342,13 +7275,35 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     },
     get cacheStats() { return { ...cacheStats }; },
     get thumbCacheBudget() { return thumbCacheBudget; },
-    get lightboxRenderer() { return gpuLb.isEnabled() ? "gpu" : "img"; },
+    get bench() { return benchEvents.slice(); },
+    resetLightboxTiles,
     get lightboxView() {
       return {
         scale: lb.scale, x: lb.x, y: lb.y, alpha: lb.alpha,
         mode: lb.zoomMode, hasTexture: !!lb.gpuTexture, gpuKey: lb.gpuKey,
         gpuCache: gpuLb.cacheSize, viewLocked: lb.viewLocked,
         renderKey: lb.renderKey, presentedKey: lb.presentedKey, forceImg: lb.forceImg,
+        tileMode: lb.tileMode, baseFull: lb.baseFull,
+        baseW: lb.baseW, baseH: lb.baseH,
+        tileSourceKey: lbTiles.sourceKey, tileMeta: lbTiles.meta ? {
+          cols: lbTiles.meta.cols, rows: lbTiles.meta.rows,
+          dec_w: lbTiles.meta.dec_w, dec_h: lbTiles.meta.dec_h,
+          src_w: lbTiles.meta.src_w, src_h: lbTiles.meta.src_h,
+          codec: lbTiles.meta.codec, alpha: !!lbTiles.meta.alpha, mime: lbTiles.meta.mime,
+          tiles: Array.isArray(lbTiles.meta.tiles) ? lbTiles.meta.tiles.length : 0,
+        } : null,
+        tileBuilding: lbTiles.building, tileFailed: lbTiles.failed,
+        bandPending: lbTiles.bandRows.size,
+        bandQueue: lbTiles.bandQueue.length,
+        bandComplete: lbTiles.bandComplete,
+        placeholderBlur: lb.placeholderBlur,
+        baseLoading: lb.baseLoading,
+        tileStrength: lightboxTileLayerStrength(),
+        tileLoading: lbTiles.visibleLoading,
+        tilePending: lbTiles.pending.size,
+        tileMemory: lbTiles.canvasBitmaps.size,
+        tileMissing: lbTiles.missing.size,
+        canvasVisible: !ui.lbCanvas.hidden && ui.lbCanvas.classList.contains("is-visible"),
       };
     },
   };

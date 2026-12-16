@@ -164,8 +164,12 @@ version = "0.1.0"
 dependencies = [
  "fast_image_resize",
  "image",
+ "jpeg-decoder",
  "kamadak-exif",
+ "libjpeg-turbo-rs",
+ "moxcms",
  "serde_json",
+ "tiff",
 ]
 
 [[package]]
@@ -175,12 +179,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+
+[[package]]
 name = "kamadak-exif"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8772c92c0f41c4a672cbdee6728253e5ae8fcc1c5eb5c6c676579565684bbf68"
 dependencies = [
  "mutate_once",
+]
+
+[[package]]
+name = "libjpeg-turbo-rs"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88a85588171f164ac78f59a0c5edecdbdd7353c7ce5ddd6696d56d1fe83d905a"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

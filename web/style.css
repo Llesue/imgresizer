@@ -1498,11 +1498,25 @@ button {
 
 .progress-top {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   font-size: 12px;
   font-weight: 600;
+}
+
+.progress-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.progress-label .spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.6px;
+  color: var(--accent);
 }
 
 #progressCount {
@@ -1846,6 +1860,7 @@ button {
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
   flex: none;
+  will-change: transform;
 }
 
 /* --- custom checkbox --- */
@@ -2032,6 +2047,10 @@ button {
 }
 
 .thumb-ph {
+  position: relative;
+  z-index: 0;
+  overflow: hidden;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2043,6 +2062,35 @@ button {
   letter-spacing: 0.06em;
   color: var(--ink-3);
   text-align: center;
+  background: linear-gradient(135deg, rgba(255, 252, 245, 0.72), rgba(231, 223, 207, 0.58));
+}
+
+/* Blurred colour placeholder while the real thumbnail is being developed. */
+.thumb-ph::before {
+  content: "";
+  position: absolute;
+  inset: -26px;
+  z-index: -1;
+  background:
+    radial-gradient(46% 52% at 26% 30%, rgba(197, 92, 58, 0.36), transparent 72%),
+    radial-gradient(50% 56% at 74% 34%, rgba(38, 121, 111, 0.28), transparent 72%),
+    radial-gradient(56% 52% at 48% 82%, rgba(198, 151, 70, 0.26), transparent 72%),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0));
+  filter: blur(18px);
+  transform: scale(1.1);
+  animation: thumbBlurPulse 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.thumb-ph > * {
+  position: relative;
+  z-index: 1;
+}
+
+.thumb-card.is-unreadable .thumb-ph::before {
+  opacity: 0.28;
+  animation: none;
+  filter: blur(22px) saturate(0.45);
 }
 
 .thumb-ph b {
@@ -2070,9 +2118,33 @@ button {
   color: var(--danger);
 }
 
+.thumb-ph .thumb-error {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: normal;
+  line-height: 1.35;
+  color: var(--danger);
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.thumb-error-line {
+  margin-top: 3px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  line-height: 1.4;
+  color: var(--danger);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .thumb-ph .spinner {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
+  border-width: 1.6px;
+  color: var(--accent-deep);
 }
 
 .thumb-img {
@@ -2082,6 +2154,13 @@ button {
   object-fit: contain;
   user-select: none;
   animation: fadeIn 0.3s both;
+}
+
+/* Reveal a freshly decoded thumbnail from soft blur to sharp pixels. */
+.thumb-img.is-revealing {
+  animation:
+    fadeIn 0.34s ease-out both,
+    thumbFocus 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
 .thumb-card:not(.is-selected) .thumb-img,
@@ -2398,6 +2477,21 @@ button {
   background-position: 0 0, 7px 7px;
 }
 
+.preview-frame.is-loading::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border: 2px solid rgba(23, 21, 15, 0.18);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  pointer-events: none;
+}
+
 .preview-frame.is-loading::after {
   content: "显影中…";
   position: absolute;
@@ -2633,6 +2727,16 @@ button {
 @keyframes fadeIn {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+@keyframes thumbFocus {
+  from { filter: blur(9px) saturate(0.85); }
+  to { filter: blur(0) saturate(1); }
+}
+
+@keyframes thumbBlurPulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 0.95; }
 }
 
 @keyframes spin {
@@ -3880,15 +3984,55 @@ body.sheet-open {
   position: absolute;
   left: 50%;
   top: 50%;
+  z-index: 4;
   transform: translate(-50%, -50%);
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  padding: 7px 12px;
+  background: rgba(13, 12, 9, 0.72);
+  border: 1px solid rgba(242, 237, 226, 0.16);
+  border-radius: 2px;
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.08em;
-  color: rgba(242, 237, 226, 0.75);
+  color: rgba(242, 237, 226, 0.86);
   white-space: nowrap;
+  pointer-events: none;
+}
+
+.lb-spinner .spinner {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+  color: #f2ede2;
+}
+
+.lb-tile-loading {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  background: rgba(13, 12, 9, 0.72);
+  border: 1px solid rgba(242, 237, 226, 0.18);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  color: rgba(242, 237, 226, 0.88);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.lb-tile-loading .spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.6px;
+  color: #f2ede2;
 }
 
 .lb-nav {

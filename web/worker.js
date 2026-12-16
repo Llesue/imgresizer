@@ -11,6 +11,14 @@ let wasmModule = null;
 let wasmBytesCopy = null;
 let ready = false;
 
+function wasmMemBytes() {
+  try {
+    return ex && ex.memory ? ex.memory.buffer.byteLength : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
 async function initWasm(source) {
   if (source instanceof WebAssembly.Module) {
     wasmModule = source;
@@ -222,10 +230,10 @@ self.onmessage = async (event) => {
     if (type === "process") {
       const res = await handleProcess(msg);
       if (!res.meta || !res.meta.ok) {
-        self.postMessage({ id, meta: res.meta || { ok: false, error: "处理失败" } });
+        self.postMessage({ id, meta: res.meta || { ok: false, error: "处理失败" }, wasmBytes: wasmMemBytes() });
         return;
       }
-      self.postMessage({ id, meta: res.meta, bytes: res.bytes }, [res.bytes]);
+      self.postMessage({ id, meta: res.meta, bytes: res.bytes, wasmBytes: wasmMemBytes() }, [res.bytes]);
       return;
     }
 
@@ -244,6 +252,6 @@ self.onmessage = async (event) => {
     } catch (_) {
       /* ignore re-init failure */
     }
-    self.postMessage({ id, meta: { ok: false, error: message } });
+    self.postMessage({ id, meta: { ok: false, error: message }, wasmBytes: wasmMemBytes() });
   }
 };

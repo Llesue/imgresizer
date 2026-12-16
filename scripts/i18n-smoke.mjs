@@ -107,10 +107,11 @@ for (const c of cases) {
     assert.equal(switched.lang, target, "manual switch changes language");
     assert.equal(switched.stored, target, "manual switch persists");
     assert.equal(switched.active, target, "active language button updates");
-    await cdp.evaluate(`document.querySelector('#langSeg button[data-lang="auto"]').click()`);
+    await cdp.evaluate(`window.__beforeAutoReload = true; document.querySelector('#langSeg button[data-lang="auto"]').click()`);
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 150));
-      const ok = await cdp.evaluate(`localStorage.getItem('imgresizer-lang') === null`);
+      // Wait for the reloaded document, not just the old page clearing storage.
+      const ok = await cdp.evaluate(`window.__beforeAutoReload === undefined && document.documentElement.dataset.appReady === '1' && localStorage.getItem('imgresizer-lang') === null`);
       if (ok) break;
     }
     const reset = await cdp.evaluate(`({ stored: localStorage.getItem('imgresizer-lang'), lang: document.documentElement.lang, nav: navigator.language })`);

@@ -300,7 +300,7 @@
 
       <div class="progress-panel" id="progressPanel" hidden>
         <div class="progress-top">
-          <span id="progressLabel">准备中…</span>
+          <span class="progress-label"><i class="spinner" aria-hidden="true"></i><span id="progressLabel">准备中…</span></span>
           <span id="progressCount">0 / 0</span>
         </div>
         <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
@@ -425,6 +425,7 @@
     <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
     <span>无网络请求 · 无遥测 · 图片不离开本机</span>
     <span>Chrome / Edge · File System Access API</span>
+    <span class="app-version" id="appVersion">v0.1.0</span>
   </footer>
 </div>
 
@@ -470,6 +471,7 @@
         <canvas id="lbCanvas" hidden aria-label="图片预览"></canvas>
         <div class="lb-placeholder" id="lbPlaceholder" hidden></div>
         <div class="lb-spinner" id="lbSpinner" hidden><i class="spinner"></i> 显影中…</div>
+        <div class="lb-tile-loading" id="lbTileLoading" hidden role="status"><i class="spinner" aria-hidden="true"></i><span id="lbTileLoadingText">高清加载中…</span></div>
       </div>
       <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张">›</button>
       <div class="lb-hint" id="lbHint">滚轮缩放 · 拖动平移 · 双击切换 100% · 单击空白处关闭 · ← → 切换 · Esc 关闭</div>

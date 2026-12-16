@@ -6,11 +6,53 @@ use fast_image_resize::{IntoImageView, PixelType, ResizeOptions, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbImage};
+use libjpeg_turbo_rs::{compress as turbo_jpeg_compress, PixelFormat, Subsampling};
 use serde_json::{json, Value};
+
+mod embedded_thumb;
+mod jpeg_scaled;
+mod tile_bundle;
+mod tiff_stream;
 
 /// Hard cap on decoded pixels. A 100 MP image is ~400 MB as RGBA8, which is
 /// already close to what a browser tab comfortably handles.
-const MAX_PIXELS: u64 = 100_000_000;
+pub(crate) const MAX_PIXELS: u64 = 100_000_000;
+/// Hard cap on output pixels (not raw input pixels) for the streaming TIFF
+/// pipeline: a huge TIFF can be downscaled without ever materialising 100+ MP.
+pub(crate) const MAX_OUTPUT_PIXELS: u64 = 100_000_000;
+
+/// Structured core failure. `code` is a stable identifier localised by the
+/// web UI; `message` is a Chinese fallback for tests / logs; `args` carries
+/// template values (e.g. dimension numbers or an unsupported format kind).
+pub struct CoreError {
+    pub code: &'static str,
+    pub message: String,
+    pub args: Value,
+}
+
+impl CoreError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        CoreError {
+            code,
+            message: message.into(),
+            args: json!({}),
+        }
+    }
+
+    pub fn with_args(mut self, args: Value) -> Self {
+        self.args = args;
+        self
+    }
+
+    pub fn to_meta(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("ok".to_string(), Value::Bool(false));
+        map.insert("error".to_string(), Value::String(self.message.clone()));
+        map.insert("errorCode".to_string(), Value::String(self.code.to_string()));
+        map.insert("errorArgs".to_string(), self.args.clone());
+        Value::Object(map)
+    }
+}
 
 static mut RESULT: Vec<u8> = Vec::new();
 
@@ -74,6 +116,63 @@ pub extern "C" fn exif(ptr: *const u8, len: usize) -> u32 {
     0
 }
 
+/// Extract an embedded preview/thumbnail JPEG from a JPEG or TIFF header
+/// prefix. Result protocol is the same as inspect/process: meta JSON + payload.
+#[no_mangle]
+pub extern "C" fn thumbnail(ptr: *const u8, len: usize) -> u32 {
+    let input = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    match embedded_thumb::extract(input) {
+        Some(t) => {
+            let meta = json!({
+                "ok": true,
+                "format": "jpeg",
+                "width": t.width,
+                "height": t.height,
+                "orientation": t.orientation,
+                "source": t.source
+            });
+            set_result(&meta, &t.bytes);
+        }
+        None => {
+            let meta = json!({ "ok": false, "error": "未找到内置缩略图" });
+            set_result(&meta, &[]);
+        }
+    }
+    0
+}
+
+/// Scan a raw tail/metadata slice for a Photoshop thumbnail resource.
+#[no_mangle]
+pub extern "C" fn photoshop_thumbnail(ptr: *const u8, len: usize) -> u32 {
+    let input = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    match embedded_thumb::scan_photoshop_thumbnail(input) {
+        Some(t) => {
+            let meta = json!({
+                "ok": true,
+                "format": "jpeg",
+                "width": t.width,
+                "height": t.height,
+                "orientation": t.orientation,
+                "source": t.source
+            });
+            set_result(&meta, &t.bytes);
+        }
+        None => {
+            let meta = json!({ "ok": false, "error": "未找到内置缩略图" });
+            set_result(&meta, &[]);
+        }
+    }
+    0
+}
+
 /// Process an image. Input buffer layout:
 /// [options_len u32][options JSON][image bytes]
 #[no_mangle]
@@ -85,6 +184,123 @@ pub extern "C" fn process(ptr: *const u8, len: usize) -> u32 {
     };
     let (meta, payload) = process_inner(input);
     set_result(&meta, &payload);
+    0
+}
+
+/// Build a high-resolution tile bundle for the persistent lightbox tile cache.
+/// Input layout matches `process`: [opts_len u32][opts JSON][image bytes].
+/// Options: `{ "tileSize": 1024, "quality": 85 }`.
+#[no_mangle]
+pub extern "C" fn tiles(ptr: *const u8, len: usize) -> u32 {
+    tiles_common(ptr, len, None)
+}
+
+#[no_mangle]
+pub extern "C" fn tiles_reset() -> u32 {
+    jpeg_scaled::reset_tile_session();
+    0
+}
+
+/// Prepare the persistent tile session for the current file. JPEG decodes
+/// once into WASM memory; TIFF stays streaming (no decode yet).
+#[no_mangle]
+pub extern "C" fn tiles_decode_session(ptr: *const u8, len: usize) -> u32 {
+    let input = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    jpeg_scaled::reset_tile_session();
+    let result = match parse_tiles_args(input) {
+        Ok((tile_size, quality, image_bytes)) => {
+            if tiff_stream::is_tiff_magic(image_bytes) {
+                Ok(json!({ "ok": true, "format": "tiff" }))
+            } else if jpeg_scaled::is_jpeg_magic(image_bytes) {
+                jpeg_scaled::open_tile_session(image_bytes, tile_size, quality)
+            } else {
+                Err(CoreError::new(
+                    "tile_unsupported",
+                    "此格式暂不支持高分辨率瓦片缓存",
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(meta) => set_result(&meta, &[]),
+        Err(e) => set_result(&e.to_meta(), &[]),
+    }
+    0
+}
+
+/// Build only tile rows [ty_start, ty_end) (JPEG decoded session / upright
+/// strip TIFF fast path; other layouts fall back to a full bundle).
+#[no_mangle]
+pub extern "C" fn tiles_range(ptr: *const u8, len: usize, ty_start: u32, ty_end: u32) -> u32 {
+    if jpeg_scaled::has_tile_session() {
+        match jpeg_scaled::tile_session_range(Some((ty_start, ty_end))) {
+            Ok(bundle) => set_result(&bundle.to_meta(), &bundle.payload),
+            Err(e) => set_result(&e.to_meta(), &[]),
+        }
+        return 0;
+    }
+    tiles_common(ptr, len, Some((ty_start, ty_end)))
+}
+
+fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
+    if input.len() < 4 {
+        return Err(CoreError::new("invalid_input", "输入数据不完整"));
+    }
+    let opts_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+    if input.len() < 4 + opts_len {
+        return Err(CoreError::new("invalid_input", "参数数据不完整"));
+    }
+    let v: Value = serde_json::from_slice(&input[4..4 + opts_len])
+        .map_err(|e| CoreError::new("invalid_options", format!("参数解析失败：{e}")))?;
+    let tile_size = v
+        .get("tileSize")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .clamp(64, 2048) as u32;
+    let quality = v
+        .get("quality")
+        .and_then(Value::as_u64)
+        .unwrap_or(85)
+        .clamp(1, 100) as u8;
+    let image_bytes = &input[4 + opts_len..];
+    if image_bytes.is_empty() {
+        return Err(CoreError::new("empty", "图片为空"));
+    }
+    Ok((tile_size, quality, image_bytes))
+}
+
+fn tiles_common(ptr: *const u8, len: usize, row_range: Option<(u32, u32)>) -> u32 {
+    let input = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    let (tile_size, quality, image_bytes) = match parse_tiles_args(input) {
+        Ok(v) => v,
+        Err(e) => {
+            set_result(&e.to_meta(), &[]);
+            return 0;
+        }
+    };
+    let result = if tiff_stream::is_tiff_magic(image_bytes) {
+        tiff_stream::process_tiff_tiles_range(image_bytes, tile_size, quality, row_range)
+    } else if jpeg_scaled::is_jpeg_magic(image_bytes) {
+        jpeg_scaled::jpeg_tiles(image_bytes, tile_size, quality)
+    } else {
+        Err(CoreError::new(
+            "tile_unsupported",
+            "此格式暂不支持高分辨率瓦片缓存",
+        ))
+    };
+    match result {
+        Ok(bundle) => set_result(&bundle.to_meta(), &bundle.payload),
+        Err(e) => set_result(&e.to_meta(), &[]),
+    }
     0
 }
 
@@ -105,23 +321,157 @@ fn set_result(meta: &Value, payload: &[u8]) {
 // Inspect
 // ---------------------------------------------------------------------------
 
-fn inspect_inner(input: &[u8]) -> Value {
-    if input.is_empty() {
-        return error_meta("图片为空");
+enum Sniffed {
+    Image(ImageFormat),
+    Tiff,
+    Unsupported(&'static str),
+    Unknown,
+}
+
+fn sniff_input(input: &[u8]) -> Sniffed {
+    if input.len() >= 3 && input[0] == 0xFF && input[1] == 0xD8 && input[2] == 0xFF {
+        return Sniffed::Image(ImageFormat::Jpeg);
     }
-    let reader = match image::ImageReader::new(Cursor::new(input)).with_guessed_format() {
-        Ok(r) => r,
-        Err(e) => return error_meta(&format!("读取图片头失败：{e}")),
-    };
-    let format = match reader.format() {
-        Some(f) => f,
-        None => return error_meta("无法识别的图片格式"),
-    };
-    let (raw_w, raw_h) = match reader.into_dimensions() {
-        Ok(d) => d,
-        Err(e) => return error_meta(&format!("读取图片尺寸失败：{e}")),
-    };
-    let orientation = read_orientation(input);
+    if input.len() >= 4 && input[0..4] == [0x89, 0x50, 0x4E, 0x47] {
+        return Sniffed::Image(ImageFormat::Png);
+    }
+    if input.len() >= 4 && &input[0..4] == b"GIF8" {
+        return Sniffed::Image(ImageFormat::Gif);
+    }
+    if input.len() >= 12 && &input[0..4] == b"RIFF" && &input[8..12] == b"WEBP" {
+        return Sniffed::Image(ImageFormat::WebP);
+    }
+    if input.len() >= 2 && &input[0..2] == b"BM" {
+        return Sniffed::Image(ImageFormat::Bmp);
+    }
+    if tiff_stream::is_tiff_magic(input) {
+        return Sniffed::Tiff;
+    }
+    if input.starts_with(b"8BPS") {
+        return Sniffed::Unsupported("psd");
+    }
+    if input.len() >= 12 && &input[4..8] == b"ftyp" {
+        let brand = &input[8..12];
+        let heif = matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+        );
+        return Sniffed::Unsupported(if heif { "heif" } else { "isobmff" });
+    }
+    if input.starts_with(b"%PDF-") {
+        return Sniffed::Unsupported("pdf");
+    }
+    if input.starts_with(b"PK\x03\x04")
+        || input.starts_with(b"PK\x05\x06")
+        || input.starts_with(b"PK\x07\x08")
+        || input.starts_with(b"Rar!\x1a\x07")
+        || input.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || input.starts_with(&[0x1F, 0x8B])
+        || input.starts_with(b"BZh")
+        || input.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00])
+    {
+        return Sniffed::Unsupported("archive");
+    }
+    if input.starts_with(&[0xFF, 0xFE]) || input.starts_with(&[0xFE, 0xFF]) {
+        return Sniffed::Unsupported("text");
+    }
+    let body = input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input);
+    let mut start = 0;
+    while start < body.len() && body[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    if let Ok(text) = std::str::from_utf8(&body[start..]) {
+        if text.chars().all(|c| c.is_whitespace() || !c.is_control()) {
+            let head: String = text.chars().take(4096).collect();
+            if head.to_ascii_lowercase().contains("<svg") {
+                return Sniffed::Unsupported("svg");
+            }
+            return Sniffed::Unsupported("text");
+        }
+    }
+    Sniffed::Unknown
+}
+
+fn unsupported_message(kind: &str) -> (&'static str, Value) {
+    match kind {
+        "psd" => (
+            "暂不支持 PSD 文件，请先转换为 JPG / PNG / TIFF",
+            json!({ "kind": "psd" }),
+        ),
+        "heif" => (
+            "暂不支持 HEIC / AVIF 文件，请先转换为 JPG / PNG / TIFF",
+            json!({ "kind": "heif" }),
+        ),
+        "isobmff" => (
+            "暂不支持此容器格式，请先转换为 JPG / PNG / TIFF",
+            json!({ "kind": "isobmff" }),
+        ),
+        "pdf" => ("这是 PDF 文档，不是图片", json!({ "kind": "pdf" })),
+        "archive" => ("这是压缩包，不是图片", json!({ "kind": "archive" })),
+        "svg" => (
+            "暂不支持 SVG 矢量图，请先转换为 JPG / PNG / TIFF",
+            json!({ "kind": "svg" }),
+        ),
+        _ => ("这是文本文件，不是图片", json!({ "kind": "text" })),
+    }
+}
+
+fn inspect_error(code: &'static str, message: &str, args: Value) -> Value {
+    CoreError::new(code, message).with_args(args).to_meta()
+}
+
+fn inspect_retry_error(code: &'static str, message: &str, args: Value) -> Value {
+    let mut v = inspect_error(code, message, args);
+    if let Value::Object(ref mut map) = v {
+        map.insert("retry".to_string(), Value::Bool(true));
+    }
+    v
+}
+
+/// Detect JPEG progressive (SOF2/6/10/14) without decoding pixels.
+fn jpeg_is_progressive(input: &[u8]) -> bool {
+    if input.len() < 4 || input[0] != 0xFF || input[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 3 < input.len() {
+        if input[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < input.len() && input[i] == 0xFF {
+            i += 1;
+        }
+        if i >= input.len() {
+            return false;
+        }
+        let marker = input[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            if marker == 0xD9 {
+                return false;
+            }
+            continue;
+        }
+        if i + 2 > input.len() {
+            return false;
+        }
+        let len = u16::from_be_bytes([input[i], input[i + 1]]) as usize;
+        if len < 2 || i + len > input.len() {
+            return false;
+        }
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+        }
+        if marker == 0xDA {
+            return false;
+        }
+        i += len;
+    }
+    false
+}
+
+fn inspect_ok(format: &str, raw_w: u32, raw_h: u32, orientation: u32) -> Value {
     let (width, height) = if (5..=8).contains(&orientation) {
         (raw_h, raw_w)
     } else {
@@ -129,12 +479,58 @@ fn inspect_inner(input: &[u8]) -> Value {
     };
     json!({
         "ok": true,
-        "format": format_name(format),
+        "format": format,
         "width": width,
         "height": height,
         "orientation": orientation,
         "pixels": width as u64 * height as u64
     })
+}
+
+fn inspect_inner(input: &[u8]) -> Value {
+    if input.is_empty() {
+        return inspect_error("empty", "图片为空", json!({}));
+    }
+    match sniff_input(input) {
+        Sniffed::Tiff => match tiff_stream::inspect_tiff(input) {
+            Ok((raw_w, raw_h, orientation)) => inspect_ok("tiff", raw_w, raw_h, orientation),
+            Err(detail) => inspect_retry_error(
+                "header_truncated",
+                "图片头部信息不完整或已损坏",
+                json!({ "detail": detail }),
+            ),
+        },
+        Sniffed::Image(format) => {
+            let reader = image::ImageReader::with_format(Cursor::new(input), format);
+            match reader.into_dimensions() {
+                Ok((raw_w, raw_h)) => {
+                    let orientation = read_orientation(input);
+                    let mut meta = inspect_ok(format_name(format), raw_w, raw_h, orientation);
+                    if format == ImageFormat::Jpeg {
+                        if let Value::Object(ref mut map) = meta {
+                            map.insert(
+                                "progressive".to_string(),
+                                Value::Bool(jpeg_is_progressive(input)),
+                            );
+                        }
+                    }
+                    meta
+                }
+                Err(e) => inspect_retry_error(
+                    "header_truncated",
+                    "图片头部信息不完整或已损坏",
+                    json!({ "detail": e.to_string() }),
+                ),
+            }
+        }
+        Sniffed::Unsupported(kind) => {
+            let (message, args) = unsupported_message(kind);
+            inspect_error("unsupported_format", message, args)
+        }
+        Sniffed::Unknown => {
+            inspect_error("unknown_format", "无法识别的图片格式", json!({}))
+        }
+    }
 }
 
 fn error_meta(message: &str) -> Value {
@@ -328,20 +724,21 @@ fn gps_decimal(
 // Options
 // ---------------------------------------------------------------------------
 
-struct ProcessOptions {
-    mode: String,
-    value: f64,
-    width: Option<u32>,
-    height: Option<u32>,
-    format: String,
-    quality: u8,
-    background: [u8; 3],
-    no_upscale: bool,
-    png_compression: String,
+pub(crate) struct ProcessOptions {
+    pub(crate) mode: String,
+    pub(crate) value: f64,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) format: String,
+    pub(crate) quality: u8,
+    pub(crate) background: [u8; 3],
+    pub(crate) no_upscale: bool,
+    pub(crate) png_compression: String,
 }
 
-fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("参数解析失败：{e}"))?;
+fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, CoreError> {
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|e| CoreError::new("invalid_options", format!("参数解析失败：{e}")))?;
     let mode = v
         .get("mode")
         .and_then(Value::as_str)
@@ -351,7 +748,10 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
         mode.as_str(),
         "none" | "short_edge" | "long_edge" | "fit" | "percent"
     ) {
-        return Err(format!("未知的缩放模式：{mode}"));
+        return Err(CoreError::new(
+            "invalid_options",
+            format!("未知的缩放模式：{mode}"),
+        ));
     }
     let value = v.get("value").and_then(Value::as_f64).unwrap_or(0.0);
     let width = v
@@ -365,13 +765,22 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
         .filter(|n| *n > 0)
         .map(|n| n.min(u32::MAX as u64) as u32);
     if mode == "fit" && width.is_none() && height.is_none() {
-        return Err("限定框模式至少需要宽度或高度".into());
+        return Err(CoreError::new(
+            "invalid_options",
+            "限定框模式至少需要宽度或高度",
+        ));
     }
     if matches!(mode.as_str(), "short_edge" | "long_edge") && value < 1.0 {
-        return Err("目标像素必须大于 0".into());
+        return Err(CoreError::new(
+            "invalid_options",
+            "目标像素必须大于 0",
+        ));
     }
     if mode == "percent" && (value <= 0.0 || value > 1000.0) {
-        return Err("缩放百分比必须在 0 到 1000 之间".into());
+        return Err(CoreError::new(
+            "invalid_options",
+            "缩放百分比必须在 0 到 1000 之间",
+        ));
     }
     let format = v
         .get("format")
@@ -379,7 +788,10 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
         .unwrap_or("keep")
         .to_string();
     if !matches!(format.as_str(), "keep" | "jpeg" | "png" | "webp") {
-        return Err(format!("未知的输出格式：{format}"));
+        return Err(CoreError::new(
+            "invalid_options",
+            format!("未知的输出格式：{format}"),
+        ));
     }
     let quality = v
         .get("quality")
@@ -408,7 +820,10 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
         .unwrap_or("default")
         .to_string();
     if !matches!(png_compression.as_str(), "default" | "fast" | "best") {
-        return Err(format!("未知的 PNG 压缩档位：{png_compression}"));
+        return Err(CoreError::new(
+            "invalid_options",
+            format!("未知的 PNG 压缩档位：{png_compression}"),
+        ));
     }
     Ok(ProcessOptions {
         mode,
@@ -429,49 +844,89 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, String> {
 
 fn process_inner(input: &[u8]) -> (Value, Vec<u8>) {
     if input.len() < 4 {
-        return (error_meta("输入数据不完整"), Vec::new());
+        return (
+            CoreError::new("invalid_input", "输入数据不完整").to_meta(),
+            Vec::new(),
+        );
     }
     let opts_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
     if input.len() < 4 + opts_len {
-        return (error_meta("参数数据不完整"), Vec::new());
+        return (
+            CoreError::new("invalid_input", "参数数据不完整").to_meta(),
+            Vec::new(),
+        );
     }
     let opts = match parse_options(&input[4..4 + opts_len]) {
         Ok(o) => o,
-        Err(e) => return (error_meta(&e), Vec::new()),
+        Err(e) => return (e.to_meta(), Vec::new()),
     };
     let image_bytes = &input[4 + opts_len..];
     if image_bytes.is_empty() {
-        return (error_meta("图片为空"), Vec::new());
+        return (CoreError::new("empty", "图片为空").to_meta(), Vec::new());
     }
 
     match run_pipeline(image_bytes, &opts) {
         Ok((meta, payload)) => (meta, payload),
-        Err(e) => (error_meta(&e), Vec::new()),
+        Err(e) => (e.to_meta(), Vec::new()),
     }
 }
 
-fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec<u8>), String> {
+fn run_pipeline(
+    image_bytes: &[u8],
+    opts: &ProcessOptions,
+) -> Result<(Value, Vec<u8>), CoreError> {
+    // Streaming TIFF path: handles huge TIFFs without allocating full RGBA.
+    if tiff_stream::is_tiff_magic(image_bytes) {
+        match tiff_stream::process_tiff(image_bytes, opts)? {
+            tiff_stream::TiffOutcome::Done { meta, payload } => return Ok((meta, payload)),
+            tiff_stream::TiffOutcome::Fallback => {}
+        }
+    }
+    // DCT-scaled JPEG path: decodes huge JPEGs near the target resolution
+    // instead of materialising full 200-300 MP pixel buffers.
+    if jpeg_scaled::is_jpeg_magic(image_bytes) {
+        match jpeg_scaled::process_jpeg(image_bytes, opts)? {
+            jpeg_scaled::JpegOutcome::Done { meta, payload } => return Ok((meta, payload)),
+            jpeg_scaled::JpegOutcome::Fallback => {}
+        }
+    }
+
     // 1. Identify format and guard against absurdly large images before decode.
     let reader = image::ImageReader::new(Cursor::new(image_bytes))
         .with_guessed_format()
-        .map_err(|e| format!("读取图片头失败：{e}"))?;
-    let input_format = reader.format().ok_or_else(|| "无法识别的图片格式".to_string())?;
-    let (raw_w, raw_h) = reader
-        .into_dimensions()
-        .map_err(|e| format!("读取图片尺寸失败：{e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            CoreError::new("read_header_failed", format!("读取图片头失败：{detail}"))
+                .with_args(json!({ "detail": detail }))
+        })?;
+    let input_format = reader
+        .format()
+        .ok_or_else(|| CoreError::new("unknown_format", "无法识别的图片格式"))?;
+    let (raw_w, raw_h) = reader.into_dimensions().map_err(|e| {
+        let detail = e.to_string();
+        CoreError::new("read_dimensions_failed", format!("读取图片尺寸失败：{detail}"))
+            .with_args(json!({ "detail": detail }))
+    })?;
     if raw_w == 0 || raw_h == 0 {
-        return Err("图片尺寸为 0".into());
+        return Err(CoreError::new("zero_dimensions", "图片尺寸为 0"));
     }
     if raw_w as u64 * raw_h as u64 > MAX_PIXELS {
         let mp = (raw_w as f64 * raw_h as f64 / 1_000_000.0).round();
-        return Err(format!(
-            "图片像素过大（约 {mp:.0} MP），浏览器版单张上限约 100 MP"
-        ));
+        return Err(
+            CoreError::new(
+                "too_large",
+                format!("图片像素过大（约 {mp:.0} MP），浏览器版单张上限约 100 MP"),
+            )
+            .with_args(json!({ "mp": mp as u64 })),
+        );
     }
 
     // 2. Decode, then apply EXIF orientation before anything else.
-    let mut img = image::load_from_memory_with_format(image_bytes, input_format)
-        .map_err(|e| format!("解码失败：{e}"))?;
+    let mut img = image::load_from_memory_with_format(image_bytes, input_format).map_err(|e| {
+        let detail = e.to_string();
+        CoreError::new("decode_failed", format!("解码失败：{detail}"))
+            .with_args(json!({ "detail": detail }))
+    })?;
     let orientation = read_orientation(image_bytes);
     img = apply_orientation(img, orientation);
 
@@ -490,29 +945,72 @@ fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec
     let (out_w, out_h) = compute_dims(in_w, in_h, opts);
     let resized = (out_w, out_h) != (in_w, in_h);
     if resized {
-        let pixel_type = img
-            .pixel_type()
-            .ok_or_else(|| "不支持的像素类型".to_string())?;
-        let mut dst = FirImage::new(out_w, out_h, pixel_type);
-        let mut resizer = Resizer::new();
-        resizer
-            .resize(&img, &mut dst, &ResizeOptions::default())
-            .map_err(|e| format!("缩放失败：{e}"))?;
-        let buffer = dst.into_vec();
-        img = match pixel_type {
-            PixelType::U8x4 => DynamicImage::ImageRgba8(
-                image::RgbaImage::from_raw(out_w, out_h, buffer)
-                    .ok_or_else(|| "缩放结果缓冲区异常".to_string())?,
-            ),
-            PixelType::U8x3 => DynamicImage::ImageRgb8(
-                RgbImage::from_raw(out_w, out_h, buffer)
-                    .ok_or_else(|| "缩放结果缓冲区异常".to_string())?,
-            ),
-            _ => return Err("不支持的像素类型".into()),
-        };
+        img = resize_image(img, out_w, out_h)?;
     }
-
     let in_fmt = format_name(input_format);
+    finalize_image(
+        img, in_fmt, orientation, opts, in_w, in_h, out_w, out_h, resized,
+    )
+}
+
+pub(crate) fn resize_image(
+    img: DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> Result<DynamicImage, CoreError> {
+    let pixel_type = img
+        .pixel_type()
+        .ok_or_else(|| CoreError::new("decode_failed", "不支持的像素类型"))?;
+    let mut dst = FirImage::new(out_w, out_h, pixel_type);
+    let mut resizer = Resizer::new();
+    resizer
+        .resize(&img, &mut dst, &ResizeOptions::default())
+        .map_err(|e| CoreError::new("resize_failed", format!("缩放失败：{e}")))?;
+    let buffer = dst.into_vec();
+    match pixel_type {
+        PixelType::U8x4 => Ok(DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(out_w, out_h, buffer)
+                .ok_or_else(|| CoreError::new("decode_failed", "缩放结果缓冲区异常"))?,
+        )),
+        PixelType::U8x3 => Ok(DynamicImage::ImageRgb8(
+            RgbImage::from_raw(out_w, out_h, buffer)
+                .ok_or_else(|| CoreError::new("decode_failed", "缩放结果缓冲区异常"))?,
+        )),
+        _ => Err(CoreError::new("decode_failed", "不支持的像素类型")),
+    }
+}
+
+fn encode_jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, CoreError> {
+    let q = quality.clamp(1, 100);
+    if let Ok(bytes) = turbo_jpeg_compress(
+        rgb.as_raw(),
+        rgb.width() as usize,
+        rgb.height() as usize,
+        PixelFormat::Rgb,
+        q,
+        Subsampling::S420,
+    ) {
+        return Ok(bytes);
+    }
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, q);
+    encoder
+        .encode_image(&DynamicImage::ImageRgb8(rgb.clone()))
+        .map_err(|e| CoreError::new("encode_failed", format!("JPEG 编码失败：{e}")))?;
+    Ok(out)
+}
+
+pub(crate) fn finalize_image(
+    img: DynamicImage,
+    in_fmt: &str,
+    orientation: u32,
+    opts: &ProcessOptions,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    resized: bool,
+) -> Result<(Value, Vec<u8>), CoreError> {
     let out_fmt = match opts.format.as_str() {
         "jpeg" => "jpeg".to_string(),
         "png" => "png".to_string(),
@@ -524,16 +1022,10 @@ fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec
             _ => "png".to_string(),
         },
     };
-
-    // 4. Encode.
     let (payload_kind, payload) = match out_fmt.as_str() {
         "jpeg" => {
             let rgb = flatten_to_rgb(&img, opts.background);
-            let mut out = Vec::new();
-            let mut encoder = JpegEncoder::new_with_quality(&mut out, opts.quality);
-            encoder
-                .encode_image(&DynamicImage::ImageRgb8(rgb))
-                .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+            let out = encode_jpeg_rgb(&rgb, opts.quality)?;
             ("encoded", out)
         }
         "png" => {
@@ -551,7 +1043,7 @@ fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec
                 );
                 encoder
                     .write_image(img.as_bytes(), out_w, out_h, img.color().into())
-                    .map_err(|e| format!("PNG 编码失败：{e}"))?;
+                    .map_err(|e| CoreError::new("encode_failed", format!("PNG 编码失败：{e}")))?;
             }
             ("encoded", out)
         }
@@ -562,9 +1054,13 @@ fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec
             let rgba = img.into_rgba8();
             ("rgba", rgba.into_raw())
         }
-        other => return Err(format!("不支持的输出格式：{other}")),
+        other => {
+            return Err(CoreError::new(
+                "unsupported_output",
+                format!("不支持的输出格式：{other}"),
+            ))
+        }
     };
-
     let meta = json!({
         "ok": true,
         "format_in": in_fmt,
@@ -582,7 +1078,7 @@ fn run_pipeline(image_bytes: &[u8], opts: &ProcessOptions) -> Result<(Value, Vec
     Ok((meta, payload))
 }
 
-fn compute_dims(w: u32, h: u32, opts: &ProcessOptions) -> (u32, u32) {
+pub(crate) fn compute_dims(w: u32, h: u32, opts: &ProcessOptions) -> (u32, u32) {
     let mut nw = w as f64;
     let mut nh = h as f64;
     match opts.mode.as_str() {
@@ -658,7 +1154,12 @@ fn format_name(f: ImageFormat) -> &'static str {
     }
 }
 
-fn read_orientation(bytes: &[u8]) -> u32 {
+pub(crate) fn read_orientation(bytes: &[u8]) -> u32 {
+    if tiff_stream::is_tiff_magic(bytes) {
+        if let Some(o) = tiff_stream::read_orientation(bytes) {
+            return o;
+        }
+    }
     let mut cursor = Cursor::new(bytes);
     let Ok(data) = exif::Reader::new().read_from_container(&mut cursor) else {
         return 1;
@@ -669,7 +1170,7 @@ fn read_orientation(bytes: &[u8]) -> u32 {
         .unwrap_or(1)
 }
 
-fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     match orientation {
         2 => img.fliph(),
         3 => img.rotate180(),

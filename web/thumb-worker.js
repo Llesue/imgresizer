@@ -1,60 +1,423 @@
 /*
- * ImgResizer Web — dedicated image worker (thumbnails + inspector preview).
- * Decodes images off the main thread with createImageBitmap (honoring EXIF
- * orientation), downscales to the requested box and encodes a compact WebP
- * (PNG fallback). The File is structured-cloned from the page; nothing is
- * transferred over the network.
+ * ImgResizer Web — dedicated image worker (thumbnails + inspector preview + decode).
+ * Uses the browser's native codecs when available and falls back to the shared
+ * Rust/WASM core (which now streams TIFF strips/tiles) for TIFF or failed native
+ * decodes. The File is structured-cloned from the page; nothing is uploaded.
  *
  * Message types:
+ *   { type: "init", module: WebAssembly.Module } -> { type: "ready", wasm }
  *   { id, type: "thumb",   file, targetW, targetH, quality }
  *   { id, type: "preview", file, targetW, targetH, quality, format, background }
  *   { id, type: "decode",  file, targetW, targetH }  -> transferable ImageBitmap
  */
 
-self.onmessage = async (event) => {
-  const msg = event.data;
-  if (!msg || typeof msg !== "object") return;
-  const { id, type } = msg;
-  if (type !== "thumb" && type !== "preview" && type !== "decode") {
-    self.postMessage({ id, ok: false, error: "未知的请求类型" });
-    return;
+let ex = null;
+let wasmReady = false;
+let wasmModule = null;
+let tileSession = null;
+
+function wasmMemBytes() {
+  try {
+    return wasmReady && ex && ex.memory ? ex.memory.buffer.byteLength : 0;
+  } catch (_) {
+    return 0;
   }
-  // Decode only: hand a transferable ImageBitmap to the page for GPU upload.
-  // No encode/decode round-trip and no main-thread createImageBitmap.
-  if (type === "decode") {
-    let bm = null;
-    try {
-      if (typeof createImageBitmap !== "function") throw new Error("当前浏览器不支持后台解码");
-      const file = msg.file;
-      if (!file) throw new Error("缺少图片文件");
-      const opts = { imageOrientation: "from-image" };
-      if (msg.targetW > 0 && msg.targetH > 0) {
-        opts.resizeWidth = Math.max(1, Math.round(msg.targetW));
-        opts.resizeHeight = Math.max(1, Math.round(msg.targetH));
-        opts.resizeQuality = "high";
+}
+
+function dropTileSession() {
+  if (tileSession && wasmReady && ex) {
+    try { ex.dealloc(tileSession.ptr, tileSession.total); } catch (_) { /* ignore */ }
+  }
+  tileSession = null;
+}
+
+async function initWasm(source) {
+  if (!(source instanceof WebAssembly.Module)) throw new Error("缺少 WASM 模块");
+  wasmModule = source;
+  const instance = await WebAssembly.instantiate(source, {});
+  ex = instance.exports;
+  wasmReady = true;
+  tileSession = null;
+}
+
+async function recoverWasm(err) {
+  if (!wasmModule || !wasmReady) return;
+  const text = String((err && err.message) || err || "");
+  if (!/RuntimeError|unreachable|out of bounds|memory/i.test(text)) return;
+  try {
+    wasmReady = false;
+    ex = null;
+    tileSession = null;
+    await initWasm(wasmModule);
+  } catch (_) {
+    wasmReady = false;
+    ex = null;
+    tileSession = null;
+  }
+}
+
+function readResult() {
+  const mem = ex.memory.buffer;
+  const ptr = ex.result_ptr();
+  const total = ex.result_len();
+  const view = new DataView(mem, ptr, total);
+  const metaLen = view.getUint32(0, true);
+  const payloadLen = view.getUint32(4, true);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(mem, ptr + 8, metaLen)));
+  const payload = new Uint8Array(mem, ptr + 8 + metaLen, payloadLen);
+  return { meta, payload };
+}
+
+function wasmProcessBytes(bytes, options) {
+  if (!wasmReady || !ex) throw new Error("处理核心尚未就绪");
+  const optsBytes = new TextEncoder().encode(JSON.stringify(options || {}));
+  const total = 4 + optsBytes.length + bytes.length;
+  const ptr = ex.alloc(total);
+  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
+  mem.set(optsBytes, 4);
+  mem.set(bytes, 4 + optsBytes.length);
+  ex.process(ptr, total);
+  const res = readResult();
+  ex.dealloc(ptr, total);
+  return res;
+}
+
+function wasmThumbResult(fnName, bytes) {
+  if (!wasmReady || !ex || typeof ex[fnName] !== "function") return null;
+  const ptr = ex.alloc(bytes.length);
+  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+  ex[fnName](ptr, bytes.length);
+  const res = readResult();
+  const meta = res.meta;
+  let bytesOut = null;
+  if (meta && meta.ok && res.payload && res.payload.length) {
+    bytesOut = res.payload.slice();
+  }
+  ex.dealloc(ptr, bytes.length);
+  return bytesOut ? { bytes: bytesOut, meta } : null;
+}
+
+function wasmTilesBytes(bytes, options) {
+  if (!wasmReady || !ex || typeof ex.tiles !== "function") throw new Error("处理核心尚未就绪");
+  const optsBytes = new TextEncoder().encode(JSON.stringify(options || {}));
+  const total = 4 + optsBytes.length + bytes.length;
+  const ptr = ex.alloc(total);
+  new Uint8Array(ex.memory.buffer, ptr, total).set(optsBytes, 4);
+  const all = new Uint8Array(ex.memory.buffer, ptr, total);
+  all.set(bytes, 4 + optsBytes.length);
+  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
+  ex.tiles(ptr, total);
+  const res = readResult();
+  const meta = res.meta;
+  const payload = meta && meta.ok ? res.payload.slice() : null;
+  ex.dealloc(ptr, total);
+  if (!payload) throw metaError(meta, "无法生成瓦片");
+  return { meta, payload };
+}
+
+function wasmEmbeddedThumbnail(bytes) {
+  return wasmThumbResult("thumbnail", bytes);
+}
+
+function metaError(meta, fallback) {
+  const err = new Error((meta && meta.error) || fallback || "处理失败");
+  if (meta && meta.errorCode) err.code = meta.errorCode;
+  if (meta && meta.errorArgs) err.args = meta.errorArgs;
+  if (meta) err.meta = meta;
+  return err;
+}
+
+function isTiffFile(file) {
+  const name = String((file && file.name) || "");
+  const type = String((file && file.type) || "");
+  return /\.tiff?$/i.test(name) || /^image\/tiff/i.test(type);
+}
+
+function isLargeJpeg(msg, file) {
+  const fmt = String(msg.sourceFormat || "");
+  const name = String((file && file.name) || "");
+  if (!(fmt === "jpeg" || /\.jpe?g$/i.test(name))) return false;
+  const w = Number(msg.sourceW) || 0;
+  const h = Number(msg.sourceH) || 0;
+  return w * h > 24_000_000 || Math.max(w, h) > 6000 || (Number(file.size) || 0) > 12 * 1024 * 1024;
+}
+
+function shouldUseWasm(msg, file) {
+  return isTiffFile(file) || isLargeJpeg(msg, file);
+}
+
+async function nativeTiles(file, msg) {
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas === "undefined") {
+    throw new Error("当前浏览器不支持后台图像处理");
+  }
+  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  try {
+    const bw = bitmap.width || 0;
+    const bh = bitmap.height || 0;
+    if (!bw || !bh) throw new Error("无法生成瓦片");
+    const size = Math.max(64, Math.min(2048, Math.round(Number(msg.options && msg.options.tileSize) || 1024)));
+    const qRaw = Number(msg.options && msg.options.quality);
+    const q = Math.min(1, Math.max(0.1, Number.isFinite(qRaw) && qRaw > 0 ? (qRaw > 1 ? qRaw / 100 : qRaw) : 0.85));
+    const name = String((file && file.name) || "");
+    const type = String((file && file.type) || "");
+    const alphaLike = /\.(png|webp|gif)$/i.test(name) || /^image\/(png|webp|gif)/i.test(type);
+    const mime = alphaLike ? "image/png" : "image/jpeg";
+    const cols = Math.ceil(bw / size);
+    const rows = Math.ceil(bh / size);
+    const tiles = [];
+    const chunks = [];
+    let off = 0;
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        const x = tx * size;
+        const y = ty * size;
+        const w = Math.min(size, bw - x);
+        const h = Math.min(size, bh - y);
+        const c = new OffscreenCanvas(w, h);
+        const ctx = c.getContext("2d");
+        if (!ctx) throw new Error("无法创建画布");
+        ctx.drawImage(bitmap, x, y, w, h, 0, 0, w, h);
+        const blob = await c.convertToBlob({ type: mime, quality: alphaLike ? undefined : q });
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        tiles.push({ x, y, w, h, off, len: buf.length });
+        chunks.push(buf);
+        off += buf.length;
       }
-      bm = await createImageBitmap(file, opts);
-      const width = bm.width, height = bm.height;
-      self.postMessage({ id, ok: true, bitmap: bm, width, height }, [bm]);
-    } catch (err) {
-      if (bm && bm.close) { try { bm.close(); } catch (_) { /* ignore */ } }
-      self.postMessage({ id, ok: false, error: String((err && err.message) || err || "解码失败") });
     }
-    return;
+    const payload = new Uint8Array(off);
+    let p = 0;
+    for (const ch of chunks) { payload.set(ch, p); p += ch.length; }
+    return {
+      meta: {
+        ok: true, format: "tiles", tile: size,
+        src_w: bw, src_h: bh, dec_w: bw, dec_h: bh,
+        cols, rows, alpha: alphaLike, codec: alphaLike ? "png" : "jpeg",
+        mime, tiles,
+      },
+      payload,
+    };
+  } finally {
+    if (bitmap && bitmap.close) bitmap.close();
   }
-  const isPreview = type === "preview";
+}
+
+async function handleTiles(file, msg) {
+  if (shouldUseWasm(msg, file) || isTiffFile(file)) {
+    if (!wasmReady) throw new Error("处理核心尚未就绪");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return wasmTilesBytes(bytes, msg.options || {});
+  }
+  try {
+    return await nativeTiles(file, msg);
+  } catch (err) {
+    if (!wasmReady) throw err;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return wasmTilesBytes(bytes, msg.options || {});
+  }
+}
+
+function qualityFraction(msg, isPreview) {
+  return Math.min(1, Math.max(0.05, Number(msg.quality) || (isPreview ? 0.86 : 0.74)));
+}
+
+function wasmBoxOptions(msg, format, qualityInt) {
+  const opts = {
+    mode: "none",
+    value: 0,
+    format,
+    quality: qualityInt,
+    background: Array.isArray(msg.background)
+      ? msg.background.map((n) => Math.max(0, Math.min(255, Math.round(Number(n) || 0))))
+      : [255, 255, 255],
+    noUpscale: true,
+    pngCompression: "default",
+  };
+  const tw = Math.max(0, Math.round(Number(msg.targetW) || 0));
+  const th = Math.max(0, Math.round(Number(msg.targetH) || 0));
+  if (tw > 0 || th > 0) {
+    opts.mode = "fit";
+    if (tw > 0) opts.width = tw;
+    if (th > 0) opts.height = th;
+  }
+  return opts;
+}
+
+async function encodeRgbaBlob(payload, width, height, quality) {
+  if (typeof OffscreenCanvas === "undefined") {
+    throw new Error("当前浏览器不支持后台图像处理");
+  }
+  if (!(width > 0 && height > 0)) throw new Error("无法生成图像");
+  const need = width * height * 4;
+  if (payload.byteLength < need) throw new Error("图像像素数据不完整");
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建画布");
+  const pixels = new Uint8ClampedArray(payload.buffer, payload.byteOffset, need);
+  ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+  let blob = null;
+  try {
+    blob = await canvas.convertToBlob({ type: "image/webp", quality });
+  } catch (_) {
+    blob = null;
+  }
+  if (!blob || blob.type !== "image/webp") {
+    try {
+      blob = await canvas.convertToBlob({ type: "image/png" });
+    } catch (_) {
+      blob = null;
+    }
+  }
+  if (!blob) throw new Error("无法生成图像");
+  return blob;
+}
+
+async function rgbaToBitmap(payload, width, height) {
+  if (typeof OffscreenCanvas === "undefined") {
+    throw new Error("当前浏览器不支持后台图像处理");
+  }
+  if (!(width > 0 && height > 0)) throw new Error("无法生成图像");
+  const need = width * height * 4;
+  if (payload.byteLength < need) throw new Error("图像像素数据不完整");
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建画布");
+  const pixels = new Uint8ClampedArray(payload.buffer, payload.byteOffset, need);
+  ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+  if (typeof canvas.transferToImageBitmap === "function") {
+    try {
+      return canvas.transferToImageBitmap();
+    } catch (_) { /* fall through */ }
+  }
+  if (typeof createImageBitmap === "function") return await createImageBitmap(canvas);
+  throw new Error("无法生成图像");
+}
+
+const MIME = { jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+
+function drawOrientedBitmap(ctx, bitmap, tw, th, orientation) {
+  const bw = bitmap.width || 1;
+  const bh = bitmap.height || 1;
+  const o = orientation >= 1 && orientation <= 8 ? orientation : 1;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "medium";
+  if (o === 1) {
+    ctx.drawImage(bitmap, 0, 0, tw, th);
+  } else {
+    const sx = tw / bw;
+    const sy = th / bh;
+    const tx = tw / bh;
+    const ty = th / bw;
+    let a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    switch (o) {
+      case 2: a = -sx; d = sy; e = tw; break;
+      case 3: a = -sx; d = -sy; e = tw; f = th; break;
+      case 4: a = sx; d = -sy; f = th; break;
+      case 5: b = ty; c = tx; break;
+      case 6: b = ty; c = -tx; e = tw; break;
+      case 7: b = -ty; c = -tx; e = tw; f = th; break;
+      case 8: b = -ty; c = tx; f = th; break;
+      default: break;
+    }
+    ctx.transform(a, b, c, d, e, f);
+    ctx.drawImage(bitmap, 0, 0);
+  }
+  ctx.restore();
+}
+
+function shouldTryEmbeddedThumb(file, msg) {
+  if (!wasmReady || !ex || typeof ex.thumbnail !== "function") return false;
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas === "undefined") return false;
+  if (isTiffFile(file)) return true;
+  const fmt = String(msg.sourceFormat || "");
+  const name = String((file && file.name) || "");
+  if (fmt === "jpeg" || /\.jpe?g$/i.test(name)) {
+    const w = Number(msg.sourceW) || 0;
+    const h = Number(msg.sourceH) || 0;
+    const px = w * h;
+    return px > 24_000_000 || Math.max(w, h) > 6000 || (Number(file.size) || 0) > 12 * 1024 * 1024;
+  }
+  return false;
+}
+
+async function tryEmbeddedThumb(file, msg) {
+  if (!shouldTryEmbeddedThumb(file, msg)) return null;
+  const size = Number(file.size) || 0;
+  if (!size) return null;
+  const tiff = isTiffFile(file);
+  const prefixLen = Math.min(size, tiff ? 8 * 1024 * 1024 : 4 * 1024 * 1024);
+  const prefix = new Uint8Array(await file.slice(0, prefixLen).arrayBuffer());
+  let found = wasmEmbeddedThumbnail(prefix);
+  if ((!found || !found.bytes || !found.bytes.length) && tiff && size > prefixLen) {
+    const tailStart = Math.max(prefixLen, size - 8 * 1024 * 1024);
+    if (tailStart < size) {
+      const tail = new Uint8Array(await file.slice(tailStart, size).arrayBuffer());
+      found = wasmThumbResult("photoshop_thumbnail", tail);
+      if (found && found.bytes && found.bytes.length) {
+        found = { bytes: found.bytes, meta: { ...found.meta, orientation: Number(msg.sourceOrientation) || 1 } };
+      }
+    }
+  }
+  if (!found || !found.bytes || !found.bytes.length) return null;
   let bitmap = null;
   try {
-    if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas === "undefined") {
-      throw new Error("当前浏览器不支持后台图像处理");
-    }
-    const file = msg.file;
-    if (!file) throw new Error("缺少图片文件");
-    const tw0 = Math.max(1, Math.round(msg.targetW || 0));
-    const th0 = Math.max(1, Math.round(msg.targetH || 0));
+    const thumbBlob = new Blob([found.bytes], { type: "image/jpeg" });
+    bitmap = await createImageBitmap(thumbBlob);
+    if (!bitmap || !bitmap.width || !bitmap.height) return null;
     const haveBox = !!(msg.targetW > 0 && msg.targetH > 0);
-    const quality = Math.min(1, Math.max(0.05, Number(msg.quality) || (isPreview ? 0.86 : 0.74)));
+    let tw = Math.max(1, Math.round(msg.targetW || 0));
+    let th = Math.max(1, Math.round(msg.targetH || 0));
+    if (!haveBox) {
+      const side = Math.max(1, Math.round(msg.maxSide || 240));
+      const orientation = Number(found.meta.orientation) || Number(msg.sourceOrientation) || 1;
+      let sw = Number(msg.sourceW) || bitmap.width;
+      let sh = Number(msg.sourceH) || bitmap.height;
+      if (!msg.sourceW && orientation >= 5) [sw, sh] = [sh, sw];
+      const scale = Math.min(1, side / Math.max(1, sw, sh));
+      tw = Math.max(1, Math.round(sw * scale));
+      th = Math.max(1, Math.round(sh * scale));
+    }
+    const canvas = new OffscreenCanvas(tw, th);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const orientation = Number(found.meta.orientation) || Number(msg.sourceOrientation) || 1;
+    drawOrientedBitmap(ctx, bitmap, tw, th, orientation);
+    if (bitmap.close) bitmap.close();
+    bitmap = null;
+    const q = qualityFraction(msg, false);
+    let blob = null;
+    try {
+      blob = await canvas.convertToBlob({ type: "image/webp", quality: q });
+    } catch (_) {
+      blob = null;
+    }
+    if (!blob || blob.type !== "image/webp") {
+      try {
+        blob = await canvas.convertToBlob({ type: "image/png" });
+      } catch (_) {
+        blob = null;
+      }
+    }
+    if (!blob) return null;
+    return { blob, width: tw, height: th, embedded: true };
+  } finally {
+    if (bitmap && bitmap.close) {
+      try { bitmap.close(); } catch (_) { /* ignore */ }
+    }
+  }
+}
 
+async function nativeGenerate(file, msg, isPreview) {
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas === "undefined") {
+    throw new Error("当前浏览器不支持后台图像处理");
+  }
+  const tw0 = Math.max(1, Math.round(msg.targetW || 0));
+  const th0 = Math.max(1, Math.round(msg.targetH || 0));
+  const haveBox = !!(msg.targetW > 0 && msg.targetH > 0);
+  const quality = qualityFraction(msg, isPreview);
+  let bitmap = null;
+  try {
     if (haveBox) {
       try {
         bitmap = await createImageBitmap(file, {
@@ -68,7 +431,6 @@ self.onmessage = async (event) => {
       }
     }
     if (!bitmap) {
-      // Fallback: full decode, then scale with drawImage.
       bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
     }
     const bw = bitmap.width || 1;
@@ -81,7 +443,6 @@ self.onmessage = async (event) => {
       tw = Math.max(1, Math.round(bw * scale));
       th = Math.max(1, Math.round(bh * scale));
     }
-
     const canvas = new OffscreenCanvas(tw, th);
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("无法创建画布");
@@ -110,11 +471,252 @@ self.onmessage = async (event) => {
       }
     }
     if (!blob) throw new Error("无法生成图像");
-    self.postMessage({ id, ok: true, blob, width: tw, height: th });
-  } catch (err) {
+    return { blob, width: tw, height: th };
+  } finally {
     if (bitmap && bitmap.close) {
       try { bitmap.close(); } catch (_) { /* ignore */ }
     }
-    self.postMessage({ id, ok: false, error: String((err && err.message) || err || "图像生成失败") });
+  }
+}
+
+async function wasmThumb(file, msg) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const q = qualityFraction(msg, false);
+  const opts = wasmBoxOptions(msg, "webp", Math.min(100, Math.max(1, Math.round(q * 100))));
+  const { meta, payload } = wasmProcessBytes(bytes, opts);
+  if (!meta || !meta.ok) throw metaError(meta, "无法生成图像");
+  const width = Math.max(1, Math.round(meta.width_out));
+  const height = Math.max(1, Math.round(meta.height_out));
+  const blob = await encodeRgbaBlob(payload, width, height, q);
+  return { blob, width, height };
+}
+
+async function wasmPreview(file, msg) {
+  const format = ["jpeg", "png", "webp"].includes(msg.format) ? msg.format : "png";
+  const q = qualityFraction(msg, true);
+  const opts = wasmBoxOptions(msg, format, Math.min(100, Math.max(1, Math.round(q * 100))));
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const { meta, payload } = wasmProcessBytes(bytes, opts);
+  if (!meta || !meta.ok) throw metaError(meta, "无法生成图像");
+  const width = Math.max(1, Math.round(meta.width_out));
+  const height = Math.max(1, Math.round(meta.height_out));
+  let blob;
+  if (meta.payload === "rgba" || format === "webp") {
+    blob = await encodeRgbaBlob(payload, width, height, q);
+  } else {
+    blob = new Blob([payload.slice()], { type: MIME[format] || "application/octet-stream" });
+  }
+  return { blob, width, height };
+}
+
+async function nativeDecode(file, msg) {
+  if (typeof createImageBitmap !== "function") throw new Error("当前浏览器不支持后台解码");
+  const opts = { imageOrientation: "from-image" };
+  if (msg.targetW > 0 && msg.targetH > 0) {
+    opts.resizeWidth = Math.max(1, Math.round(msg.targetW));
+    opts.resizeHeight = Math.max(1, Math.round(msg.targetH));
+    opts.resizeQuality = "high";
+  }
+  const bm = await createImageBitmap(file, opts);
+  return { bitmap: bm, width: bm.width, height: bm.height };
+}
+
+async function wasmDecode(file, msg) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const opts = wasmBoxOptions(msg, "webp", 82);
+  const { meta, payload } = wasmProcessBytes(bytes, opts);
+  if (!meta || !meta.ok) throw metaError(meta, "解码失败");
+  const width = Math.max(1, Math.round(meta.width_out));
+  const height = Math.max(1, Math.round(meta.height_out));
+  const bitmap = await rgbaToBitmap(payload, width, height);
+  return { bitmap, width, height };
+}
+
+self.onmessage = async (event) => {
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+
+  if (msg.type === "init") {
+    try {
+      await initWasm(msg.module);
+      self.postMessage({ type: "ready", wasm: true });
+    } catch (err) {
+      wasmReady = false;
+      ex = null;
+      // Still report ready: native createImageBitmap / OffscreenCanvas jobs
+      // remain usable even if the WASM module failed to instantiate.
+      self.postMessage({
+        type: "ready",
+        wasm: false,
+        error: String((err && err.message) || err || "WASM 初始化失败"),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "tile-open" || msg.type === "tile-band" || msg.type === "tile-close") {
+    const sid = msg.id;
+    if (!wasmReady || !ex) {
+      self.postMessage({ id: sid, ok: false, error: "处理核心尚未就绪", wasmBytes: wasmMemBytes() });
+      return;
+    }
+    try {
+      if (msg.type === "tile-close") {
+        if (typeof ex.tiles_reset === "function") { try { ex.tiles_reset(); } catch (_) { /* ignore */ } }
+        dropTileSession();
+        self.postMessage({ id: sid, ok: true, wasmBytes: wasmMemBytes() });
+        return;
+      }
+      if (msg.type === "tile-open") {
+        if (typeof ex.tiles_reset === "function") { try { ex.tiles_reset(); } catch (_) { /* ignore */ } }
+        dropTileSession();
+        if (!msg.file) throw new Error("缺少图片文件");
+        const bytes = new Uint8Array(await msg.file.arrayBuffer());
+        const opts = new TextEncoder().encode(JSON.stringify(msg.options || {}));
+        const total = 4 + opts.length + bytes.length;
+        const ptr = ex.alloc(total);
+        const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+        new DataView(ex.memory.buffer, ptr, 4).setUint32(0, opts.length, true);
+        mem.set(opts, 4);
+        mem.set(bytes, 4 + opts.length);
+        tileSession = { ptr, total, key: String(msg.key || "") };
+        let meta = { ok: true };
+        if (typeof ex.tiles_decode_session === "function") {
+          ex.tiles_decode_session(ptr, total);
+          const res = readResult();
+          meta = res.meta || { ok: false, error: "瓦片会话初始化失败" };
+          if (!meta.ok) {
+            if (typeof ex.tiles_reset === "function") { try { ex.tiles_reset(); } catch (_) { /* ignore */ } }
+            dropTileSession();
+            throw metaError(meta, "瓦片会话初始化失败");
+          }
+        }
+        self.postMessage({ id: sid, ok: true, meta, wasmBytes: wasmMemBytes() });
+        return;
+      }
+      if (!tileSession) throw new Error("瓦片会话尚未打开");
+      if (typeof ex.tiles_range !== "function") throw new Error("处理核心不支持分带瓦片");
+      const tyStart = Math.max(0, Math.round(Number(msg.tyStart) || 0));
+      const tyEnd = Math.max(tyStart + 1, Math.round(Number(msg.tyEnd) || (tyStart + 1)));
+      ex.tiles_range(tileSession.ptr, tileSession.total, tyStart, tyEnd);
+      const res = readResult();
+      const meta = res.meta;
+      if (!meta || !meta.ok) throw metaError(meta, "无法生成瓦片");
+      const payload = res.payload.slice();
+      const out = payload.buffer;
+      self.postMessage({ id: sid, ok: true, meta, payload: out, wasmBytes: wasmMemBytes() }, [out]);
+      return;
+    } catch (err) {
+      const out = {
+        id: sid, ok: false,
+        error: String((err && err.message) || err || "无法生成瓦片"),
+        wasmBytes: wasmMemBytes(),
+      };
+      if (err && err.code) out.errorCode = err.code;
+      if (err && err.args) out.errorArgs = err.args;
+      self.postMessage(out);
+      return;
+    }
+  }
+
+  const { id, type } = msg;
+  if (type !== "thumb" && type !== "preview" && type !== "decode" && type !== "tiles") {
+    self.postMessage({ id, ok: false, error: "未知的请求类型", wasmBytes: wasmMemBytes() });
+    return;
+  }
+
+  if (type === "tiles") {
+    try {
+      if (!msg.file) throw new Error("缺少图片文件");
+      const res = await handleTiles(msg.file, msg);
+      const payload = res.payload;
+      const out = payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength
+        ? payload.buffer
+        : payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+      self.postMessage({ id, ok: true, meta: res.meta, payload: out, wasmBytes: wasmMemBytes() }, [out]);
+    } catch (err) {
+      const out = { id, ok: false, error: String((err && err.message) || err || "无法生成瓦片"), wasmBytes: wasmMemBytes() };
+      if (err && err.code) out.errorCode = err.code;
+      if (err && err.args) out.errorArgs = err.args;
+      self.postMessage(out);
+    }
+    return;
+  }
+
+  let bitmapToClose = null;
+  try {
+    const file = msg.file;
+    if (!file) throw new Error("缺少图片文件");
+
+    if (type === "decode") {
+      let res = null;
+      let nativeErr = null;
+      const preferWasm = shouldUseWasm(msg, file);
+      if (!preferWasm && typeof createImageBitmap === "function") {
+        try {
+          res = await nativeDecode(file, msg);
+        } catch (err) {
+          nativeErr = err;
+        }
+      }
+      if (!res) {
+        if (!wasmReady) throw nativeErr || new Error("处理核心尚未就绪");
+        try {
+          res = await wasmDecode(file, msg);
+        } catch (err) {
+          await recoverWasm(err);
+          throw err;
+        }
+      }
+      bitmapToClose = res.bitmap;
+      self.postMessage(
+        { id, ok: true, bitmap: res.bitmap, width: res.width, height: res.height, wasmBytes: wasmMemBytes() },
+        [res.bitmap]
+      );
+      bitmapToClose = null;
+      return;
+    }
+
+    const isPreview = type === "preview";
+    let res = null;
+    let nativeErr = null;
+    if (!isPreview) {
+      try {
+        res = await tryEmbeddedThumb(file, msg);
+      } catch (_) {
+        res = null;
+      }
+    }
+    const preferWasm = shouldUseWasm(msg, file);
+    if (!res && !preferWasm) {
+      try {
+        res = await nativeGenerate(file, msg, isPreview);
+      } catch (err) {
+        nativeErr = err;
+      }
+    }
+    if (!res) {
+      if (!wasmReady) throw nativeErr || new Error("当前浏览器不支持后台图像处理");
+      try {
+        res = isPreview ? await wasmPreview(file, msg) : await wasmThumb(file, msg);
+      } catch (err) {
+        await recoverWasm(err);
+        throw err;
+      }
+    }
+    self.postMessage({ id, ok: true, blob: res.blob, width: res.width, height: res.height, wasmBytes: wasmMemBytes() });
+  } catch (err) {
+    if (bitmapToClose && bitmapToClose.close) {
+      try { bitmapToClose.close(); } catch (_) { /* ignore */ }
+    }
+    const out = {
+      id,
+      ok: false,
+      error: String((err && err.message) || err || "图像生成失败"),
+      wasmBytes: wasmMemBytes(),
+    };
+    if (err && err.code) out.errorCode = err.code;
+    if (err && err.args) out.errorArgs = err.args;
+    self.postMessage(out);
   }
 };
