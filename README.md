@@ -9,6 +9,8 @@
 - **不覆盖原图**：重名自动追加 `_1`、`_2` …
 - **多语言**：自动跟随浏览器语言，内置简体中文 / English / Español，其他语言回退 English；右上角 `AUTO / ZH / EN / ES` 可手动切换并记住选择（`AUTO` 恢复跟随浏览器），也支持 `?lang=zh-CN|en|es` 或 `localStorage["imgresizer-lang"]`
 
+![ImgResizer Web 界面（1440×710）](docs/screenshot.png)
+
 ## 使用方法
 
 ### 桌面文件夹模式（Chrome / Edge）
