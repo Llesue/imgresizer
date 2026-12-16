@@ -6,7 +6,7 @@
 
   // [English, Español]
   const D = {
-    "ImgResizer — 本地图片压印台": ["ImgResizer — Local Image Press", "ImgResizer — Prensa local de imágenes"],
+    "ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF": ["ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover", "ImgResizer — Redimensionar y comprimir imágenes por lotes (local)"],
     "本地图片压印台": ["Local Image Press", "Prensa local de imágenes"],
     "本地处理 · 0 上传": ["Local processing · 0 uploads", "Proceso local · 0 cargas"],
     "把大图，压到": ["Resize large photos to", "Redimensiona fotos grandes a"],
@@ -589,6 +589,7 @@
   function detect() {
     let requested = "";
     try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
+    if (!requested) requested = window.__IMGRESIZER_LANG__ || "";
     if (!requested) { try { requested = localStorage.getItem(LANG_KEY) || ""; } catch (_) { /* ignore */ } }
     const raw = String(requested || navigator.language || navigator.userLanguage || "en").toLowerCase();
     if (raw.startsWith("zh")) return SUPPORTED.zh;
@@ -611,10 +612,33 @@
 
   const ATTRS = ["title", "aria-label", "placeholder", "aria-pressed"];
 
+  function applySeo() {
+    const head = document.head;
+    if (!head) return;
+    const seo = window.__IMGRESIZER_SEO__ && window.__IMGRESIZER_SEO__[lang];
+    if (!seo) return;
+    const find = (attr, key) => head.querySelector('meta[' + attr + '="' + key + '"]');
+    const set = (attr, key, value) => {
+      if (!value) return;
+      const el = find(attr, key);
+      if (el) el.setAttribute("content", value);
+    };
+    set("name", "description", seo.description);
+    set("property", "og:title", seo.title);
+    set("property", "og:description", seo.description);
+    set("property", "og:locale", seo.ogLocale);
+    set("property", "og:image:alt", seo.ogImageAlt);
+    set("name", "twitter:title", seo.title);
+    set("name", "twitter:description", seo.description);
+    set("name", "twitter:image:alt", seo.ogImageAlt);
+  }
+
   function apply(root) {
     const scope = root || document;
     document.documentElement.lang = lang;
-    document.title = t(document.title);
+    const seo = window.__IMGRESIZER_SEO__ && window.__IMGRESIZER_SEO__[lang];
+    document.title = (seo && seo.title) || t(document.title);
+    applySeo();
     const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const p = node.parentElement;
@@ -650,6 +674,17 @@
         if (!next || next === "auto") localStorage.removeItem(LANG_KEY);
         else localStorage.setItem(LANG_KEY, next);
       } catch (_) { /* ignore */ }
+      const forced = window.__IMGRESIZER_LANG__;
+      if (forced) {
+        const current = forced === SUPPORTED.zh ? "" : forced;
+        const target = !next || next === "auto" ? "" : (SUPPORTED[next] || "");
+        if (target === current) return;
+        const fileProto = location.protocol === "file:";
+        const leaf = fileProto ? "/index.html" : "/";
+        if (!current) location.href = target ? target + leaf : (fileProto ? "index.html" : "./");
+        else location.href = target ? "../" + target + leaf : ".." + leaf;
+        return;
+      }
       location.reload();
     },
     markActive() {

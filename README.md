@@ -72,15 +72,33 @@
 - Node.js 18+（仅构建/测试用，无 npm 依赖）
 
 ```powershell
-# 1. 编译 Rust/WASM 并内联生成单文件 HTML
+# 1. 编译 Rust/WASM 并内联生成站点产物
 node scripts/build.mjs
-# 产物: dist/ImgResizer.html
+# 产物: dist/index.html（zh-CN）、dist/en/index.html、dist/es/index.html、dist/ImgResizer.html（单文件离线版）
 
 # 只重新打包（WASM 未改动时）
 node scripts/build.mjs --skip-cargo
+
+# 绑定自定义域名后重新构建（canonical / hreflang / Open Graph / sitemap 均使用该地址）
+SITE_URL=https://your.domain node scripts/build.mjs --skip-cargo
 ```
 
-`scripts/build.mjs` 会依次：调用 `cargo build --release --target wasm32-unknown-unknown`，读取 `web/index.html` 并把 `web/fonts.css`（可选）、`web/style.css`、`web/worker.js`、`web/thumb-worker.js`、WASM 的 Base64、`web/app.js` 替换进占位符，输出 `dist/ImgResizer.html`。
+`scripts/build.mjs` 会依次：调用 `cargo build --release --target wasm32-unknown-unknown`，读取 `web/index.html` 并把 `web/fonts.css`（可选）、`web/style.css`、`web/worker.js`、`web/thumb-worker.js`、WASM 的 Base64、`web/app.js` 替换进占位符；随后读取 `web/seo.json`，为 zh-CN / en / es 分别生成 `<head>`（description、canonical、hreflang、Open Graph / Twitter Card、WebApplication JSON-LD、favicon），输出 `dist/index.html`、`dist/en/index.html`、`dist/es/index.html`（各自强制对应语言）与单文件离线版 `dist/ImgResizer.html`（保留自动检测浏览器语言），并生成 `dist/robots.txt`、`dist/sitemap.xml`、`dist/og-cover.png`（取自 `docs/screenshot.png`）和 `dist/favicon.svg`。`SITE_URL` 未设置时默认为 `https://imgresizer.disboi.com`。
+
+## 部署（Cloudflare Workers + 静态资源 / Workers Builds）
+
+Cloudflare 已把 Workers 与 Pages 合并到同一个入口，新静态站点推荐直接用 Workers Static Assets（Pages 仍可用，但只是维护模式）：
+
+- 仓库根目录的 `wrangler.toml` 已声明 `[assets] directory = "./dist"`，无需 Worker 脚本。
+- 控制台「Workers & Pages → 创建 → 连接到 Git」选本仓库：
+  - 构建命令：留空
+  - 部署命令：`npx wrangler deploy`
+  - 预览命令：`npx wrangler preview`（默认，可关预览构建）
+  - 预览构建 / Cloudflare Access 按需开关
+- 每次 push 到 `main` 自动构建部署，其他分支生成 Preview；仓库已提交 `dist/`，改完源码后在本地重新构建再提交。
+- 默认 canonical / sitemap 指向 `https://imgresizer.disboi.com`；换域名时执行 `SITE_URL=https://新域名 node scripts/build.mjs --skip-cargo` 重新构建并提交 `dist/`。
+- 多语言静态 URL：`/`（zh-CN）、`/en/`、`/es/`，各带独立 `lang`、title、description、canonical、hreflang 与 JSON-LD；运行时切换语言在站点页之间跳转，单文件离线版仍用 `localStorage` + 浏览器语言。
+- 上线后在 Google Search Console / Bing Webmaster Tools 提交 `sitemap.xml`。
 
 字体（`web/fonts.css`）是从 Google Fonts 抓取的拉丁子集（Fraunces、IBM Plex Mono、IBM Plex Sans）和页面标题用字的思源宋体（Noto Serif SC）子集，以 Base64 内嵌。需要重新生成时：
 
@@ -112,7 +130,8 @@ node scripts/gpu-lightbox-test.mjs
 # 5. 真实大目录「正在检测图片信息」性能探针（只读前 256 KB 文件头；可传目录路径）
 node scripts/real-dir-perf.mjs "D:\photos\your-folder"
 
-# 6. 多语言冒烟：zh-CN / en / es / 其它语言回退 en，含动态摘要文案
+# 6. 多语言与静态 SEO 冒烟：zh-CN / en / es / 其它语言回退 en，含动态摘要文案、
+#    独立多语言页面的 canonical/hreflang/JSON-LD/robots/sitemap 与语言切换跳转
 node scripts/i18n-smoke.mjs
 ```
 
@@ -141,9 +160,13 @@ web/style.css                     视觉样式（editorial darkroom / print ledg
 web/app.js                        UI 状态、File System Access、导入导出、Worker 池、预设、EXIF、Lightbox、ZIP
 web/worker.js                     Web Worker：持有 WASM，原生引擎（createImageBitmap/OffscreenCanvas）与 WASM 回退
 web/thumb-worker.js               缩略图专用 Worker：离屏解码、缩放并编码 WebP/PNG
+web/i18n.js                       离线多语言运行时（zh-CN / en / es）与 SEO meta 同步
+web/seo.json                      多语言 SEO 文案（title / description / ogLocale / features）
+web/favicon.svg                   favicon（构建时内联为 data URI 并输出到 dist/）
 web/fonts.css                     内嵌字体（由 fetch-fonts.mjs 生成）
-scripts/build.mjs                 构建单文件 HTML
+scripts/build.mjs                 构建多语言站点产物与离线单文件
 scripts/fetch-fonts.mjs           抓取字体子集
+scripts/i18n-smoke.mjs            多语言与静态 SEO 冒烟测试
 scripts/test-core.mjs             WASM 核心测试
 scripts/e2e-test.mjs              浏览器端到端测试
 scripts/cdp.mjs                   极简 CDP 测试辅助
@@ -152,7 +175,13 @@ scripts/verify-outputs.py         Pillow + zipfile 校验 e2e 输出
 tests/mock-fs.js                  页面内目录句柄模拟（供 e2e 测试注入）
 tests/fixtures/                   测试图片夹具
 tests/out/                        测试输出（运行测试后生成）
-dist/ImgResizer.html              最终单文件产物
+dist/index.html                   zh-CN 站点首页（Pages 部署入口）
+dist/en/index.html                en 静态页
+dist/es/index.html                es 静态页
+dist/ImgResizer.html              单文件离线版（自动检测浏览器语言）
+dist/robots.txt / sitemap.xml     抓取规则与多语言站点地图
+dist/og-cover.png                 社交分享封面图（1320×880）
+dist/favicon.svg                  favicon 静态文件
 ```
 
 ## 技术说明

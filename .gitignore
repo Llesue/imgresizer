@@ -1,5 +1,6 @@
 # Build intermediates
 /target/
+/.wrangler/
 
 # Generated test outputs and screenshots
 /tests/out/

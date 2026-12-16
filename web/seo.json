@@ -1,0 +1,44 @@
+{
+  "zh-CN": {
+    "title": "ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF",
+    "description": "在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。",
+    "ogLocale": "zh_CN",
+    "ogImageAlt": "ImgResizer 本地图片压印台界面截图",
+    "features": [
+      "批量压缩图片",
+      "自定义尺寸缩放",
+      "JPG / PNG / WebP / BMP / GIF / TIFF 格式转换",
+      "去除 EXIF 与 GPS 定位信息",
+      "浏览器本地处理 · 0 上传",
+      "离线可用"
+    ]
+  },
+  "en": {
+    "title": "ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover",
+    "description": "Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.",
+    "ogLocale": "en_US",
+    "ogImageAlt": "ImgResizer local image resizing web app screenshot",
+    "features": [
+      "Batch image compression",
+      "Custom resize rules",
+      "Convert between JPG, PNG, WebP, BMP, GIF and TIFF",
+      "Strip EXIF and GPS metadata",
+      "100% in-browser processing · 0 uploads",
+      "Works offline"
+    ]
+  },
+  "es": {
+    "title": "ImgResizer — Redimensionar y comprimir imágenes por lotes (local)",
+    "description": "Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.",
+    "ogLocale": "es_ES",
+    "ogImageAlt": "Captura de la interfaz de ImgResizer",
+    "features": [
+      "Compresión de imágenes por lotes",
+      "Reglas de redimensionado personalizadas",
+      "Conversión entre JPG, PNG, WebP, BMP, GIF y TIFF",
+      "Eliminación de metadatos EXIF y GPS",
+      "Procesamiento 100% local · 0 subidas",
+      "Funciona sin conexión"
+    ]
+  }
+}
