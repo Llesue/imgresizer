@@ -1193,8 +1193,16 @@
     function loadWasmModule() {
       if (wasmModule) return Promise.resolve(wasmModule);
       if (!wasmModulePromise) {
-        wasmModulePromise = Promise.resolve().then(() => {
-          const bytes = decodeBase64(ui.wasmB64.textContent.trim());
+        wasmModulePromise = Promise.resolve().then(async () => {
+          let bytes;
+          const el = ui.wasmB64;
+          if (el && el.dataset && el.dataset.src) {
+            const r = await fetch(el.dataset.src);
+            if (!r.ok) throw new Error("WASM 加载失败：" + r.status);
+            bytes = await r.arrayBuffer();
+          } else {
+            bytes = decodeBase64((el ? el.textContent : "").trim());
+          }
           return WebAssembly.compile(bytes);
         }).then((mod) => {
           wasmModule = mod;
@@ -8382,5 +8390,19 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     },
   };
 
-  init();
+  // Split site builds fetch worker source and WASM as separate cached assets.
+  // The standalone single-file build has everything inline and skips this.
+  async function preloadSplitAssets() {
+    for (const el of [ui.workerSrc, ui.thumbWorkerSrc]) {
+      if (!el || el.textContent.trim()) continue;
+      const src = el.dataset && el.dataset.src;
+      if (!src) continue;
+      try {
+        const r = await fetch(src);
+        if (r.ok) el.textContent = await r.text();
+      } catch (_) { /* file:// preview or offline: inlined workers stay empty */ }
+    }
+  }
+
+  preloadSplitAssets().then(init, () => init());
 })();

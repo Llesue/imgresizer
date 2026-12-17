@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ const wasmPath = path.join(root, "target/wasm32-unknown-unknown/release/imgresiz
 // Canonical origin used in canonical / hreflang / Open Graph / sitemap URLs.
 const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
 const SEO = JSON.parse(fs.readFileSync(path.join(web, "seo.json"), "utf8"));
+const APP_VERSION = "0.1.3";
 const LANG_PAGES = [
   { lang: "zh-CN", out: "index.html", pageUrl: `${SITE_URL}/`, forced: true },
   { lang: "en", out: "en/index.html", pageUrl: `${SITE_URL}/en/`, forced: true },
@@ -38,7 +40,15 @@ function runCargo() {
 }
 
 if (!process.argv.includes("--skip-cargo")) runCargo();
-fs.rmSync(dist, { recursive: true, force: true });
+function cleanDist(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) { cleanDist(full); fs.rmdirSync(full); }
+    else fs.unlinkSync(full);
+  }
+}
+cleanDist(dist);
 fs.mkdirSync(dist, { recursive: true });
 
 if (!fs.existsSync(wasmPath)) {
@@ -49,7 +59,7 @@ if (!fs.existsSync(wasmPath)) {
 const read = (p) => fs.readFileSync(p, "utf8");
 const readOpt = (p) => (fs.existsSync(p) ? read(p) : "");
 
-let html = read(path.join(web, "index.html"));
+const rawHtml = read(path.join(web, "index.html"));
 const css = read(path.join(web, "style.css"));
 const fonts = readOpt(path.join(web, "fonts.css"));
 const worker = read(path.join(web, "worker.js"));
@@ -74,6 +84,7 @@ function inject(text, marker, replacement) {
   return text.replace(marker, () => replacement);
 }
 
+let html = rawHtml;
 html = inject(html, "/*__FONTS_CSS__*/", fonts);
 html = inject(html, "/*__CSS__*/", css);
 html = inject(html, "/*__WORKER_JS__*/", worker);
@@ -105,6 +116,24 @@ function langUrl(lang) {
   return lang === "zh-CN" ? `${SITE_URL}/` : `${SITE_URL}/${lang}/`;
 }
 
+const assets = {};
+function writeHashedAsset(name, bytes, ext) {
+  const hash = crypto.createHash("sha1").update(bytes).digest("hex").slice(0, 10);
+  const fileName = `${name}.${hash}.${ext}`;
+  fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(dist, "assets", fileName), bytes);
+  assets[name] = `/assets/${fileName}`;
+  return assets[name];
+}
+
+writeHashedAsset("style", css, "css");
+writeHashedAsset("fonts", fonts, "css");
+writeHashedAsset("worker", worker, "js");
+writeHashedAsset("thumb-worker", thumbWorker, "js");
+writeHashedAsset("i18n", i18n, "js");
+writeHashedAsset("app", app, "js");
+writeHashedAsset("core", wasm, "wasm");
+
 function renderSeoHead(lang, pageUrl, forced) {
   const meta = SEO[lang];
   const ogImage = shot ? `${SITE_URL}/og-cover.png` : "";
@@ -121,10 +150,13 @@ function renderSeoHead(lang, pageUrl, forced) {
     "inLanguage": lang,
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
     "featureList": meta.features,
+    "applicationName": "ImgResizer",
+    "softwareVersion": APP_VERSION,
+    ...(shot ? { screenshot: `${SITE_URL}/og-cover.png` } : {}),
   };
   const lines = [
     `<meta name="description" content="${htmlEsc(meta.description)}">`,
-    `<meta name="robots" content="index,follow,max-image-preview:large">`,
+    `<meta name="robots" content="${forced ? "index,follow,max-image-preview:large" : "noindex,follow"}">`,
     `<link rel="canonical" href="${htmlEsc(pageUrl)}">`,
     ...Object.keys(SEO).map((l) => `<link rel="alternate" hreflang="${l}" href="${htmlEsc(langUrl(l))}">`),
     `<link rel="alternate" hreflang="x-default" href="${htmlEsc(langUrl("zh-CN"))}">`,
@@ -156,9 +188,29 @@ function renderSeoHead(lang, pageUrl, forced) {
 
 function renderPage(page) {
   const meta = SEO[page.lang];
-  let out = inject(html, "<!--__SEO_HEAD__-->", renderSeoHead(page.lang, page.pageUrl, page.forced));
+  const split = page.forced;
+  const base = split ? rawHtml : html;
+  let out = inject(base, "<!--__SEO_HEAD__-->", renderSeoHead(page.lang, page.pageUrl, page.forced));
   out = out.replace(/<html lang="[^"]*">/, `<html lang="${page.lang}">`);
   out = out.replace(/<title>[^<]*<\/title>/, `<title>${htmlEsc(meta.title)}</title>`);
+  if (split) {
+    const prefix = page.out.includes("/") ? "../" : "";
+    const url = (u) => prefix + u.replace(/^\//, "");
+    const replaceTag = (re, replacement) => {
+      if (!re.test(out)) { console.error(`Split marker not found: ${re}`); process.exit(1); }
+      out = out.replace(re, replacement);
+    };
+    replaceTag(/<style>\/\*__FONTS_CSS__\*\/<\/style>/, `<link rel="stylesheet" href="${url(assets.fonts)}">`);
+    replaceTag(/<style>\/\*__CSS__\*\/<\/style>/, `<link rel="stylesheet" href="${url(assets.style)}">`);
+    replaceTag(/<script id="wasm-b64" type="application\/octet-stream">__WASM_BASE64__<\/script>/,
+      `<script id="wasm-b64" type="application/octet-stream" data-src="${url(assets.core)}"></script>`);
+    replaceTag(/<script id="thumb-worker-src" type="text\/plain">\/\*__THUMB_WORKER_JS__\*\/<\/script>/,
+      `<script id="thumb-worker-src" type="text/plain" data-src="${url(assets["thumb-worker"])}"></script>`);
+    replaceTag(/<script id="worker-src" type="text\/plain">\/\*__WORKER_JS__\*\/<\/script>/,
+      `<script id="worker-src" type="text/plain" data-src="${url(assets.worker)}"></script>`);
+    replaceTag(/<script>\/\*__I18N_JS__\*\/<\/script>/, `<script src="${url(assets.i18n)}"></script>`);
+    replaceTag(/<script>\/\*__APP_JS__\*\/<\/script>/, `<script src="${url(assets.app)}"></script>`);
+  }
   if (/\/\*__(?:FONTS_CSS|CSS|WORKER_JS|THUMB_WORKER_JS|I18N_JS|APP_JS)__\*\/|__WASM_BASE64__|<!--__SEO_HEAD__-->/.test(out)) {
     console.error(`Unreplaced marker remains in ${page.out}`);
     process.exit(1);
@@ -194,13 +246,17 @@ if (shot) {
   console.warn("docs/screenshot.png not found; og:image will be missing");
 }
 
-const pageUrls = LANG_PAGES.filter((p) => p.forced).map((p) => langUrl(p.lang));
+const forcedPages = LANG_PAGES.filter((p) => p.forced);
+const lastmod = new Date().toISOString().slice(0, 10);
 const sitemap = [
   `<?xml version="1.0" encoding="UTF-8"?>`,
   `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">`,
-  ...pageUrls.map((url) => [
+  ...forcedPages.map((page) => [
     `  <url>`,
-    `    <loc>${url}</loc>`,
+    `    <loc>${langUrl(page.lang)}</loc>`,
+    `    <lastmod>${lastmod}</lastmod>`,
+    `    <changefreq>weekly</changefreq>`,
+    `    <priority>${page.lang === "zh-CN" ? "1.0" : "0.9"}</priority>`,
     ...Object.keys(SEO).map((l) => `    <xhtml:link rel="alternate" hreflang="${l}" href="${langUrl(l)}"/>`),
     `    <xhtml:link rel="alternate" hreflang="x-default" href="${langUrl("zh-CN")}"/>`,
     `  </url>`,
