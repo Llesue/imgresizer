@@ -10,7 +10,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 assertBuildFresh(root);
 const base = pathToFileURL(path.join(root, "dist/ImgResizer.html")).href;
 const SEO = JSON.parse(fs.readFileSync(path.join(root, "web/seo.json"), "utf8"));
-const SITE_URL = (process.env.SITE_URL || "https://img.ihtom.com").replace(/\/+$/, "");
+const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
 
 const cases = [
   { lang: "zh-CN", htmlLang: "zh-CN", seoLang: "zh-CN", start: "开始处理" },

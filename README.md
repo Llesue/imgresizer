@@ -35,6 +35,23 @@
 2. 设定规则并点击「开始处理并准备导出」。
 3. 完成后下载 ZIP 或通过系统分享面板发送；不会改动原始文件。
 
+
+## 构建与部署
+
+```bash
+# 本地开发构建（有 Rust / wasm32 target 时）
+node scripts/build.mjs
+
+# 强制从 Rust 重新编译 WASM
+BUILD_WASM=1 node scripts/build.mjs
+
+# 配置正式域名（用于 canonical / og:url / sitemap）
+SITE_URL=https://your-domain.example node scripts/build.mjs
+```
+
+部署到 Cloudflare Workers 时，在构建环境变量中设置 `SITE_URL` 为你的正式域名，例如 `https://img.ihtom.com`。
+如果不设置，会使用占位域名 `https://imgresizer.example.com`，这是为了避免 fork 项目继承别人的域名。
+
 ## 行为说明
 
 - **保持原格式**：JPG → JPG，PNG → PNG，WebP → WebP；BMP / GIF / TIFF 默认输出 PNG。
