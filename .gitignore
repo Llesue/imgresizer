@@ -8,6 +8,9 @@
 # WorkBuddy local project data
 /.workbuddy-ai/
 
+# Local audit notes
+/audit-*.md
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
