@@ -17,7 +17,7 @@
   const SUPPORTED_EXT = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"]);
   const INSPECT_START_BYTES = 256 * 1024;
   const INSPECT_MAX_BYTES = 32 * 1024 * 1024;
-  const EXIF_BYTES = 1024 * 1024;
+  const EXIF_BYTES = 8 * 1024 * 1024;
   const INSPECT_CONCURRENCY = 4;
   const INSPECT_WRITE_BATCH = 48;
   const WALK_READ_CONCURRENCY = 8;
@@ -444,6 +444,7 @@
     uploadQueue: [],
     uploadRaf: 0,
     prefetchTimer: 0,
+    lastScheduleSig: "",
     fadeRaf: 0,
   };
   let tileBuildChain = Promise.resolve();
@@ -3812,7 +3813,10 @@
       item.size = item.size || file.size || 0;
       if (!item.mtime && file.lastModified) item.mtime = file.lastModified;
       const fileSize = Number(file.size) || 0;
-      const maxBytes = Math.min(fileSize, INSPECT_MAX_BYTES);
+      // TIFF IFD/strip arrays are often at the end of the file; allow a much
+      // larger bounded prefix before giving up on those files.
+      const isTiff = /\.tiff?$/i.test(item.name || "");
+      const maxBytes = Math.min(fileSize, isTiff ? 128 * 1024 * 1024 : INSPECT_MAX_BYTES);
       let limit = Math.min(fileSize, INSPECT_START_BYTES);
       for (;;) {
         let head, reply;
@@ -5817,6 +5821,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     }
     lbTiles.epoch = oldEpoch + 1;
     if (lbTiles.prefetchTimer) { clearTimeout(lbTiles.prefetchTimer); lbTiles.prefetchTimer = 0; }
+    lbTiles.lastScheduleSig = "";
     if (lbTiles.uploadRaf) { try { cancelAnimationFrame(lbTiles.uploadRaf); } catch (_) { /* ignore */ } lbTiles.uploadRaf = 0; }
     if (lbTiles.fadeRaf) { try { cancelAnimationFrame(lbTiles.fadeRaf); } catch (_) { /* ignore */ } lbTiles.fadeRaf = 0; }
     for (const rec of lbTiles.canvasBitmaps.values()) {
@@ -6402,6 +6407,19 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       lbTiles.prefetchTimer = 0;
       updateLightboxTiles();
       return;
+    }
+    // drawLightbox() calls this on every animation frame / pointermove.
+    // Skip identical view signatures so we do not rebuild and sort the tile
+    // candidate list dozens of times per second without any view change.
+    if (delay > 0) {
+      const sig = [
+        lbTiles.epoch, lbTiles.sourceKey, lbTiles.meta && lbTiles.meta.tile,
+        lbTiles.meta && lbTiles.meta.cols, lbTiles.meta && lbTiles.meta.rows,
+        Math.round((lb.scale || 0) * 1000), Math.round(lb.x || 0), Math.round(lb.y || 0),
+        Math.round(lb.vpW || 0), Math.round(lb.vpH || 0),
+      ].join("|");
+      if (sig === lbTiles.lastScheduleSig) return;
+      lbTiles.lastScheduleSig = sig;
     }
     lbTiles.prefetchTimer = setTimeout(() => {
       lbTiles.prefetchTimer = 0;

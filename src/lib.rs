@@ -266,16 +266,25 @@ fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
     };
     let v: Value = serde_json::from_slice(&input[4..opts_end])
         .map_err(|e| CoreError::new("invalid_options", format!("参数解析失败：{e}")))?;
-    let tile_size = v
-        .get("tileSize")
-        .and_then(Value::as_u64)
-        .unwrap_or(1024)
-        .clamp(64, 2048) as u32;
-    let quality = v
-        .get("quality")
-        .and_then(Value::as_u64)
-        .unwrap_or(85)
-        .clamp(1, 100) as u8;
+    if !v.is_object() {
+        return Err(CoreError::new("invalid_options", "参数必须是 JSON 对象"));
+    }
+    let tile_size = match v.get("tileSize") {
+        Some(x) => x.as_u64().ok_or_else(|| CoreError::new("invalid_options", "tileSize 必须是整数"))?,
+        None => 1024,
+    };
+    if tile_size == 0 || tile_size > u32::MAX as u64 {
+        return Err(CoreError::new("invalid_options", "tileSize 超出范围"));
+    }
+    let tile_size = (tile_size as u32).clamp(64, 2048);
+    let quality = match v.get("quality") {
+        Some(x) => x.as_u64().ok_or_else(|| CoreError::new("invalid_options", "quality 必须是整数"))?,
+        None => 85,
+    };
+    if quality < 1 || quality > 100 {
+        return Err(CoreError::new("invalid_options", "quality 必须在 1 到 100 之间"));
+    }
+    let quality = quality as u8;
     let image_bytes = &input[opts_end..];
     if image_bytes.is_empty() {
         return Err(CoreError::new("empty", "图片为空"));
@@ -340,9 +349,14 @@ fn tiles_common(ptr: *const u8, len: usize, row_range: Option<(u32, u32)>) -> u3
 fn set_result(meta: &Value, payload: &[u8]) {
     let meta_bytes = serde_json::to_vec(meta)
         .unwrap_or_else(|_| br#"{"ok":false,"error":"failed to serialize result"}"#.to_vec());
-    let mut out = Vec::with_capacity(8 + meta_bytes.len() + payload.len());
-    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let meta_len = u32::try_from(meta_bytes.len()).unwrap_or(u32::MAX);
+    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(8usize.saturating_add(meta_bytes.len()).saturating_add(payload.len())).is_err() {
+        return;
+    }
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(payload);
     // Release a previously huge buffer instead of keeping its capacity
@@ -467,9 +481,11 @@ fn inspect_retry_error(code: &'static str, message: &str, args: Value) -> Value 
 }
 
 /// Detect JPEG progressive (SOF2/6/10/14) without decoding pixels.
-fn jpeg_is_progressive(input: &[u8]) -> bool {
+/// The second value reports whether a real SOF marker was reached, so a
+/// truncated prefix is not misreported as "baseline".
+fn jpeg_progressive_status(input: &[u8]) -> (bool, bool) {
     if input.len() < 4 || input[0] != 0xFF || input[1] != 0xD8 {
-        return false;
+        return (false, false);
     }
     let mut i = 2usize;
     while i + 3 < input.len() {
@@ -480,33 +496,23 @@ fn jpeg_is_progressive(input: &[u8]) -> bool {
         while i < input.len() && input[i] == 0xFF {
             i += 1;
         }
-        if i >= input.len() {
-            return false;
-        }
+        if i >= input.len() { return (false, false); }
         let marker = input[i];
         i += 1;
         if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
-            if marker == 0xD9 {
-                return false;
-            }
+            if marker == 0xD9 { return (false, false); }
             continue;
         }
-        if i + 2 > input.len() {
-            return false;
-        }
+        if i + 2 > input.len() { return (false, false); }
         let len = u16::from_be_bytes([input[i], input[i + 1]]) as usize;
-        if len < 2 || i + len > input.len() {
-            return false;
-        }
+        if len < 2 || i + len > input.len() { return (false, false); }
         if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            return matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+            return (matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE), true);
         }
-        if marker == 0xDA {
-            return false;
-        }
+        if marker == 0xDA { return (false, false); }
         i += len;
     }
-    false
+    (false, false)
 }
 
 fn inspect_ok(format: &str, raw_w: u32, raw_h: u32, orientation: u32) -> Value {
@@ -546,10 +552,9 @@ fn inspect_inner(input: &[u8]) -> Value {
                     let mut meta = inspect_ok(format_name(format), raw_w, raw_h, orientation);
                     if format == ImageFormat::Jpeg {
                         if let Value::Object(ref mut map) = meta {
-                            map.insert(
-                                "progressive".to_string(),
-                                Value::Bool(jpeg_is_progressive(input)),
-                            );
+                            let (progressive, known) = jpeg_progressive_status(input);
+                            map.insert("progressive".to_string(), Value::Bool(progressive));
+                            map.insert("progressiveKnown".to_string(), Value::Bool(known));
                         }
                     }
                     meta
@@ -774,14 +779,20 @@ pub(crate) struct ProcessOptions {
     pub(crate) png_compression: String,
 }
 
+fn invalid_option(msg: impl Into<String>) -> CoreError {
+    CoreError::new("invalid_options", msg)
+}
+
 fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, CoreError> {
     let v: Value = serde_json::from_slice(bytes)
-        .map_err(|e| CoreError::new("invalid_options", format!("参数解析失败：{e}")))?;
-    let mode = v
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("none")
-        .to_string();
+        .map_err(|e| invalid_option(format!("参数解析失败：{e}")))?;
+    if !v.is_object() {
+        return Err(invalid_option("参数必须是 JSON 对象"));
+    }
+    let mode = match v.get("mode") {
+        Some(x) => x.as_str().ok_or_else(|| invalid_option("mode 必须是字符串"))?.to_string(),
+        None => "none".to_string(),
+    };
     if !matches!(
         mode.as_str(),
         "none" | "short_edge" | "long_edge" | "fit" | "percent"
@@ -791,17 +802,24 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, CoreError> {
             format!("未知的缩放模式：{mode}"),
         ));
     }
-    let value = v.get("value").and_then(Value::as_f64).unwrap_or(0.0);
-    let width = v
-        .get("width")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .map(|n| n.min(u32::MAX as u64) as u32);
-    let height = v
-        .get("height")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .map(|n| n.min(u32::MAX as u64) as u32);
+    let value = match v.get("value") {
+        Some(x) => x.as_f64().ok_or_else(|| invalid_option("value 必须是数字"))?,
+        None => 0.0,
+    };
+    let parse_dim = |key: &str| -> Result<Option<u32>, CoreError> {
+        match v.get(key) {
+            None => Ok(None),
+            Some(x) => {
+                let n = x.as_u64().ok_or_else(|| invalid_option(format!("{key} 必须是正整数")))?;
+                if n == 0 || n > u32::MAX as u64 {
+                    return Err(invalid_option(format!("{key} 必须在 1 到 4294967295 之间")));
+                }
+                Ok(Some(n as u32))
+            }
+        }
+    };
+    let width = parse_dim("width")?;
+    let height = parse_dim("height")?;
     if mode == "fit" && width.is_none() && height.is_none() {
         return Err(CoreError::new(
             "invalid_options",
@@ -837,32 +855,42 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, CoreError> {
             format!("未知的输出格式：{format}"),
         ));
     }
-    let quality = v
-        .get("quality")
-        .and_then(Value::as_u64)
-        .unwrap_or(82)
-        .clamp(1, 100) as u8;
-    let background = v
-        .get("background")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            if arr.len() == 3 {
-                Some([
-                    arr[0].as_u64()?.min(255) as u8,
-                    arr[1].as_u64()?.min(255) as u8,
-                    arr[2].as_u64()?.min(255) as u8,
-                ])
-            } else {
-                None
+    let quality = match v.get("quality") {
+        Some(x) => {
+            let q = x.as_u64().ok_or_else(|| invalid_option("quality 必须是 1 到 100 的整数"))?;
+            if q < 1 || q > 100 {
+                return Err(invalid_option("quality 必须在 1 到 100 之间"));
             }
-        })
-        .unwrap_or([255, 255, 255]);
-    let no_upscale = v.get("noUpscale").and_then(Value::as_bool).unwrap_or(true);
-    let png_compression = v
-        .get("pngCompression")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_string();
+            q as u8
+        }
+        None => 82,
+    };
+    let background = match v.get("background") {
+        None => [255, 255, 255],
+        Some(x) => {
+            let arr = x.as_array().ok_or_else(|| invalid_option("background 必须是 3 个数字的数组"))?;
+            if arr.len() != 3 {
+                return Err(invalid_option("background 必须是 3 个数字的数组"));
+            }
+            let mut out = [255u8; 3];
+            for (i, item) in arr.iter().enumerate() {
+                let n = item.as_u64().ok_or_else(|| invalid_option("background 分量必须是 0 到 255 的整数"))?;
+                if n > 255 {
+                    return Err(invalid_option("background 分量必须在 0 到 255 之间"));
+                }
+                out[i] = n as u8;
+            }
+            out
+        }
+    };
+    let no_upscale = match v.get("noUpscale") {
+        Some(x) => x.as_bool().ok_or_else(|| invalid_option("noUpscale 必须是布尔值"))?,
+        None => true,
+    };
+    let png_compression = match v.get("pngCompression") {
+        Some(x) => x.as_str().ok_or_else(|| invalid_option("pngCompression 必须是字符串"))?.to_string(),
+        None => "default".to_string(),
+    };
     if !matches!(png_compression.as_str(), "default" | "fast" | "best") {
         return Err(CoreError::new(
             "invalid_options",
