@@ -105,52 +105,50 @@ struct TiffSpec {
     rgb_icc: Option<Arc<Transform8BitExecutor>>,
 }
 
-fn load_cmyk_icc(decoder: &mut TiffDecoder<'_>) -> Option<Arc<Transform8BitExecutor>> {
-    let bytes = decoder
-        .find_tag(Tag::IccProfile)
-        .ok()
-        .flatten()?
-        .into_u8_vec()
-        .ok()?;
+fn load_cmyk_icc(decoder: &mut TiffDecoder<'_>) -> Result<Option<Arc<Transform8BitExecutor>>, String> {
+    let Some(value) = decoder.find_tag(Tag::IccProfile).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let bytes = value.into_u8_vec().map_err(|e| format!("ICC 数据读取失败：{e}"))?;
     if bytes.len() < 128 {
-        return None;
+        return Err("ICC 配置过短".into());
     }
-    let src = ColorProfile::new_from_slice(&bytes).ok()?;
+    let src = ColorProfile::new_from_slice(&bytes)
+        .map_err(|e| format!("ICC 解析失败：{e}"))?;
     if src.color_space != DataColorSpace::Cmyk {
-        return None;
+        return Ok(None);
     }
     let dst = ColorProfile::new_srgb();
-    src.create_transform_8bit(
+    let transform = src.create_transform_8bit(
         Layout::Rgba,
         &dst,
         Layout::Rgb,
         TransformOptions::default(),
-    )
-    .ok()
+    ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
+    Ok(Some(transform))
 }
 
-fn load_rgb_icc(decoder: &mut TiffDecoder<'_>) -> Option<Arc<Transform8BitExecutor>> {
-    let bytes = decoder
-        .find_tag(Tag::IccProfile)
-        .ok()
-        .flatten()?
-        .into_u8_vec()
-        .ok()?;
+fn load_rgb_icc(decoder: &mut TiffDecoder<'_>) -> Result<Option<Arc<Transform8BitExecutor>>, String> {
+    let Some(value) = decoder.find_tag(Tag::IccProfile).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let bytes = value.into_u8_vec().map_err(|e| format!("ICC 数据读取失败：{e}"))?;
     if bytes.len() < 128 {
-        return None;
+        return Err("ICC 配置过短".into());
     }
-    let src = ColorProfile::new_from_slice(&bytes).ok()?;
+    let src = ColorProfile::new_from_slice(&bytes)
+        .map_err(|e| format!("ICC 解析失败：{e}"))?;
     if src.color_space != DataColorSpace::Rgb {
-        return None;
+        return Ok(None);
     }
     let dst = ColorProfile::new_srgb();
-    src.create_transform_8bit(
+    let transform = src.create_transform_8bit(
         Layout::Rgb,
         &dst,
         Layout::Rgb,
         TransformOptions::default(),
-    )
-    .ok()
+    ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
+    Ok(Some(transform))
 }
 
 fn detect_spec(
@@ -235,12 +233,12 @@ fn detect_spec(
         return Err("缺少透明通道样本".into());
     }
     let cmyk_icc = if matches!(mode, ColorMode::Cmyk | ColorMode::CmykA) {
-        load_cmyk_icc(decoder)
+        load_cmyk_icc(decoder).map_err(|e| format!("ICC 配置无效：{e}"))?
     } else {
         None
     };
     let rgb_icc = if matches!(mode, ColorMode::Rgb | ColorMode::Rgba) {
-        load_rgb_icc(decoder)
+        load_rgb_icc(decoder).map_err(|e| format!("ICC 配置无效：{e}"))?
     } else {
         None
     };
@@ -575,6 +573,8 @@ pub fn process_tiff_tiles_range(
     )?;
     sink.band_start = band_y0;
     let spec_for_chunks = spec;
+    let strip_count = decoder.strip_count().map_err(decode_err_detail)?;
+    precheck_chunk_budget(&mut decoder, &spec_for_chunks, strip_count)?;
     let mut pipeline = Pipeline::new(
         in_w,
         in_h,
@@ -1923,6 +1923,37 @@ impl Pipeline {
     }
 }
 
+const TIFF_CHUNK_BUDGET: u64 = 1024 * 1024 * 1024;
+
+/// Reject TIFFs whose decoded chunk data would exceed a fixed budget before
+ /// any chunk is read. The decoder previously discovered this only while
+ /// allocating each chunk, which could kill the WASM worker mid-image.
+fn precheck_chunk_budget(
+    decoder: &mut TiffDecoder<'_>,
+    spec: &TiffSpec,
+    count: u32,
+) -> Result<(), CoreError> {
+    let bps = ((spec.depth as u64) + 7) / 8;
+    let channels = spec.decoder_samples as u64;
+    let mut total = 0u64;
+    for idx in 0..count {
+        let (w, h) = decoder.chunk_data_dimensions(idx);
+        let add = (w as u64)
+            .saturating_mul(h as u64)
+            .saturating_mul(channels)
+            .saturating_mul(bps);
+        total = total.saturating_add(add);
+        if total > TIFF_CHUNK_BUDGET {
+            let gb = (total as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+            return Err(CoreError::new(
+                "tiff_chunk_budget",
+                format!("TIFF 解码块预计约 {gb} GB，超过 1 GB 内存预算"),
+            ).with_args(json!({ "gb": gb })));
+        }
+    }
+    Ok(())
+}
+
 fn process_chunks(
     decoder: &mut TiffDecoder<'_>,
     spec: &TiffSpec,
@@ -1939,6 +1970,11 @@ fn process_chunks(
     raw_rgba.resize(row_len, 0.0f32);
 
     let chunk_type = decoder.get_chunk_type();
+    let chunk_count = match chunk_type {
+        ChunkType::Strip => decoder.strip_count().map_err(decode_err_detail)?,
+        ChunkType::Tile => decoder.tile_count().map_err(decode_err_detail)?,
+    };
+    precheck_chunk_budget(decoder, spec, chunk_count)?;
     let scratch_width = match chunk_type {
         ChunkType::Strip => raw_w,
         ChunkType::Tile => raw_w.max(decoder.chunk_dimensions().0 as usize),
