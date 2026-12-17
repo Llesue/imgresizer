@@ -10,7 +10,7 @@ const dist = path.join(root, "dist");
 const wasmPath = path.join(root, "target/wasm32-unknown-unknown/release/imgresizer_core.wasm");
 
 // Canonical origin used in canonical / hreflang / Open Graph / sitemap URLs.
-const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
+const SITE_URL = (process.env.SITE_URL || "https://img.ihtom.com").replace(/\/+$/, "");
 const SEO = JSON.parse(fs.readFileSync(path.join(web, "seo.json"), "utf8"));
 const APP_VERSION = "0.1.3";
 const LANG_PAGES = [

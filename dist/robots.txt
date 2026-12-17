@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://imgresizer.example.com/sitemap.xml
+Sitemap: https://img.ihtom.com/sitemap.xml
