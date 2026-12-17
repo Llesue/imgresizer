@@ -31,10 +31,25 @@
 <meta name="twitter:image:alt" content="ImgResizer 本地图片压印台界面截图">
 <meta name="twitter:title" content="ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF">
 <meta name="twitter:description" content="在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/","description":"在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"zh-CN","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["批量压缩图片","自定义尺寸缩放","读取 JPG / PNG / WebP / BMP / GIF / TIFF，输出 JPG / PNG / WebP","去除 EXIF 与 GPS 定位信息","浏览器本地处理 · 0 上传","离线可用"],"applicationName":"ImgResizer","softwareVersion":"0.1.4","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/","description":"在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"zh-CN","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["批量压缩图片","自定义尺寸缩放","读取 JPG / PNG / WebP / BMP / GIF / TIFF，输出 JPG / PNG / WebP","去除 EXIF 与 GPS 定位信息","浏览器本地处理 · 0 上传","离线可用"],"applicationName":"ImgResizer","softwareVersion":"0.1.5","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
 <script>window.__IMGRESIZER_SEO__={"zh-CN":{"title":"ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF","description":"在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。","ogLocale":"zh_CN","ogImageAlt":"ImgResizer 本地图片压印台界面截图"},"en":{"title":"ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover","description":"Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.","ogLocale":"en_US","ogImageAlt":"ImgResizer local image resizing web app screenshot"},"es":{"title":"ImgResizer — Redimensionar y comprimir imágenes por lotes (local)","description":"Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.","ogLocale":"es_ES","ogImageAlt":"Captura de la interfaz de ImgResizer"}};window.__IMGRESIZER_LANG__="zh-CN";</script>
+<script>
+(function () {
+  var forced = window.__IMGRESIZER_LANG__ || "";
+  var requested = forced;
+  if (!requested) {
+    try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
+  }
+  if (!requested) { try { requested = localStorage.getItem("imgresizer-lang") || ""; } catch (_) { /* ignore */ } }
+  var raw = String(requested || "").trim().toLowerCase();
+  if (!raw || raw === "auto") raw = String(navigator.language || navigator.userLanguage || "en").toLowerCase();
+  var lang = raw.indexOf("zh") === 0 ? "zh-CN" : raw.indexOf("es") === 0 ? "es" : "en";
+  var staticLang = (document.documentElement && document.documentElement.lang) || "zh-CN";
+  if (lang !== staticLang) document.documentElement.classList.add("i18n-boot");
+})();
+</script>
 <link rel="stylesheet" href="assets/fonts.d03be77612.css">
-<link rel="stylesheet" href="assets/style.ff77848de8.css">
+<link rel="stylesheet" href="assets/style.44f75be6a5.css">
 </head>
 <body>
 <div class="grain" aria-hidden="true"></div>
@@ -453,7 +468,7 @@
     <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
     <span>无网络请求 · 无遥测 · 图片不离开本机</span>
     <span>Chrome / Edge · File System Access API</span>
-    <span class="app-version" id="appVersion">v0.1.4</span>
+    <span class="app-version" id="appVersion">v0.1.5</span>
   </footer>
 </div>
 
@@ -520,7 +535,7 @@
 <script id="wasm-b64" type="application/octet-stream" data-src="assets/core.6674aa73a6.wasm"></script>
 <script id="thumb-worker-src" type="text/plain" data-src="assets/thumb-worker.14037c2fc3.js"></script>
 <script id="worker-src" type="text/plain" data-src="assets/worker.fa0f688b4c.js"></script>
-<script src="assets/i18n.e7fbad9841.js"></script>
+<script src="assets/i18n.71b622a42c.js"></script>
 <script src="assets/app.d666dad7c3.js"></script>
 </body>
 </html>

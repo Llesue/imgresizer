@@ -215,7 +215,37 @@ for (const [rel, lang] of [["index.html", "zh-CN"], ["en/index.html", "en"], ["e
   const forced = html.match(/window\.__IMGRESIZER_LANG__=("[^"]+");/);
   assert.ok(forced, rel + ": forced language script");
   assert.equal(JSON.parse(forced[1]), lang, rel + ": forced language value");
-  console.log("static seo ->", rel, lang, JSON.stringify({ canonical: pageUrl }));
+  const bodyHtml = html.slice(html.indexOf("<body"), html.indexOf("</body>"));
+  const visibleBody = bodyHtml
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "");
+  const bodyZh = (visibleBody.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (lang === "zh-CN") {
+    assert.ok(bodyZh > 0, rel + ": Chinese static body");
+  } else {
+    assert.equal(bodyZh, 0, rel + ": body is pre-translated at build time (no Chinese before JS)");
+    assert.ok(html.includes(lang === "en" ? "Local Image Press" : "Prensa local de imágenes"), rel + ": translated brand in static HTML");
+  }
+  console.log("static seo ->", rel, lang, JSON.stringify({ canonical: pageUrl, bodyZh }));
+}
+// Localized split pages must render in the target language even before/without JS.
+for (const [rel, lang, expected] of [["en/index.html", "en", "Local Image Press"], ["es/index.html", "es", "Prensa local de imágenes"]]) {
+  const cdp = await launch({ url: "about:blank", waitMs: 200, width: 1366, height: 768 });
+  try {
+    await cdp.send("Emulation.setScriptExecutionDisabled", { value: true });
+    await cdp.send("Page.navigate", { url: pathToFileURL(path.join(root, "dist", rel)).href });
+    let text = "";
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      text = await cdp.evaluate("document.body ? document.body.innerText : ''");
+      if (text && text.trim()) break;
+    }
+    assert.ok(text.includes(expected), rel + ": no-JS first paint is in target language");
+    assert.equal((text.match(/[\u4e00-\u9fff]/g) || []).length, 0, rel + ": no Chinese visible without JS");
+    console.log("static no-JS first paint ->", rel, lang, "ok");
+  } finally {
+    cdp.close();
+  }
 }
 {
   const robots = fs.readFileSync(path.join(root, "dist/robots.txt"), "utf8");

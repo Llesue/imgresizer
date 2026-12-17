@@ -31,10 +31,25 @@
 <meta name="twitter:image:alt" content="Captura de la interfaz de ImgResizer">
 <meta name="twitter:title" content="ImgResizer — Redimensionar y comprimir imágenes por lotes (local)">
 <meta name="twitter:description" content="Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/es/","description":"Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"es","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["Compresión de imágenes por lotes","Reglas de redimensionado personalizadas","Lee JPG, PNG, WebP, BMP, GIF y TIFF; exporta JPG, PNG o WebP","Eliminación de metadatos EXIF y GPS","Procesamiento 100% local · 0 subidas","Funciona sin conexión"],"applicationName":"ImgResizer","softwareVersion":"0.1.4","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/es/","description":"Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"es","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["Compresión de imágenes por lotes","Reglas de redimensionado personalizadas","Lee JPG, PNG, WebP, BMP, GIF y TIFF; exporta JPG, PNG o WebP","Eliminación de metadatos EXIF y GPS","Procesamiento 100% local · 0 subidas","Funciona sin conexión"],"applicationName":"ImgResizer","softwareVersion":"0.1.5","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
 <script>window.__IMGRESIZER_SEO__={"zh-CN":{"title":"ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF","description":"在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。","ogLocale":"zh_CN","ogImageAlt":"ImgResizer 本地图片压印台界面截图"},"en":{"title":"ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover","description":"Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.","ogLocale":"en_US","ogImageAlt":"ImgResizer local image resizing web app screenshot"},"es":{"title":"ImgResizer — Redimensionar y comprimir imágenes por lotes (local)","description":"Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.","ogLocale":"es_ES","ogImageAlt":"Captura de la interfaz de ImgResizer"}};window.__IMGRESIZER_LANG__="es";</script>
+<script>
+(function () {
+  var forced = window.__IMGRESIZER_LANG__ || "";
+  var requested = forced;
+  if (!requested) {
+    try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
+  }
+  if (!requested) { try { requested = localStorage.getItem("imgresizer-lang") || ""; } catch (_) { /* ignore */ } }
+  var raw = String(requested || "").trim().toLowerCase();
+  if (!raw || raw === "auto") raw = String(navigator.language || navigator.userLanguage || "en").toLowerCase();
+  var lang = raw.indexOf("zh") === 0 ? "zh-CN" : raw.indexOf("es") === 0 ? "es" : "en";
+  var staticLang = (document.documentElement && document.documentElement.lang) || "zh-CN";
+  if (lang !== staticLang) document.documentElement.classList.add("i18n-boot");
+})();
+</script>
 <link rel="stylesheet" href="../assets/fonts.d03be77612.css">
-<link rel="stylesheet" href="../assets/style.ff77848de8.css">
+<link rel="stylesheet" href="../assets/style.44f75be6a5.css">
 </head>
 <body>
 <div class="grain" aria-hidden="true"></div>
@@ -53,13 +68,13 @@
         </span>
         <span class="brand-name">IMGRESIZER</span>
         <span class="brand-divider" aria-hidden="true">/</span>
-        <span class="brand-sub">本地图片压印台</span>
+        <span class="brand-sub">Prensa local de imágenes</span>
       </div>
       <div class="masthead-meta">
-        <span class="pill pill-local"><i aria-hidden="true"></i> 本地处理 · 0 上传</span>
-        <div class="lang-seg" id="langSeg" role="group" aria-label="界面语言">
-          <button type="button" data-lang="auto" title="跟随浏览器语言">AUTO</button>
-          <button type="button" data-lang="zh-CN" title="简体中文">ZH</button>
+        <span class="pill pill-local"><i aria-hidden="true"></i> Proceso local · 0 subidas</span>
+        <div class="lang-seg" id="langSeg" role="group" aria-label="Idioma de la interfaz">
+          <button type="button" data-lang="auto" title="Seguir el idioma del navegador">AUTO</button>
+          <button type="button" data-lang="zh-CN" title="Chino simplificado">ZH</button>
           <button type="button" data-lang="en" title="English">EN</button>
           <button type="button" data-lang="es" title="Español">ES</button>
         </div>
@@ -70,107 +85,107 @@
     <div class="hero">
       <div class="hero-copy">
         <p class="eyebrow"><span>RESIZE</span><span>CONVERT</span><span>STRIP EXIF</span></p>
-        <h1>把大图，压到<span class="accent">刚好</span>的尺寸。</h1>
-        <p class="lede">选中一个文件夹，全选，设定规则，剩下的交给浏览器。图片不会离开这台电脑。</p>
+        <h1>Redimensiona fotos grandes a <span class="accent">el tamaño justo</span> ni más ni menos.</h1>
+        <p class="lede">Elige una carpeta, selecciona todo, ajusta la receta y deja que el navegador haga el resto. Las imágenes nunca salen de este equipo.</p>
       </div>
-      <aside class="hero-recipe" aria-label="当前处理规则">
-        <div class="recipe-kicker"><span>当前配方</span><span>RECIPE</span></div>
-        <div class="recipe-line" id="heroRecipe">短边 1920 px</div>
-        <div class="recipe-sub" id="heroRecipeSub">保持原格式 · 质量 82 · 同目录 _1920</div>
+      <aside class="hero-recipe" aria-label="Receta actual">
+        <div class="recipe-kicker"><span>Receta actual</span><span>RECIPE</span></div>
+        <div class="recipe-line" id="heroRecipe">Lado corto 1920 px</div>
+        <div class="recipe-sub" id="heroRecipeSub">Mantener formato · Calidad 82 · Misma carpeta _1920</div>
         <div class="recipe-ruler" aria-hidden="true"><span class="recipe-ruler-mark"></span></div>
       </aside>
     </div>
   </header>
 
   <div class="compat" id="compatWarning" hidden role="alert">
-    <b id="compatTitle">当前浏览器不支持目录写入。</b>
-    <span id="compatText">已切换为“导入 → 处理 → 导出”模式：从相册或文件选择图片，导出为 ZIP 下载或分享，不写回原目录。</span>
+    <b id="compatTitle">Este navegador no admite escritura en carpetas.</b>
+    <span id="compatText">Se cambió al modo Importar → Procesar → Exportar: elige imágenes, descarga o comparte un ZIP; los originales no se modifican.</span>
   </div>
 
   <main class="workspace">
     <!-- ============================= 设置 ============================= -->
-    <aside class="panel settings" id="settingsPanel" aria-label="处理设置">
+    <aside class="panel settings" id="settingsPanel" aria-label="Ajustes de procesamiento">
       <div class="panel-head">
-        <span class="panel-title">处理规则</span>
-        <span class="panel-code">RECIPE / 04 STEPS</span>
-        <button class="sheet-close" id="settingsSheetClose" type="button">完成</button>
+        <span class="panel-title">Reglas de procesamiento</span>
+        <span class="panel-code">RECETA / 04 PASOS</span>
+        <button class="sheet-close" id="settingsSheetClose" type="button">Listo</button>
       </div>
 
       <div class="settings-scroll">
       <div class="preset-block">
         <div class="preset-row">
-          <label for="presetSelect">配方</label>
-          <select id="presetSelect" aria-label="选择配方"></select>
-          <button id="presetSaveBtn" type="button" title="将当前设置另存为配方">保存…</button>
-          <button id="presetDeleteBtn" type="button" title="删除当前自定义配方" disabled>删除</button>
+          <label for="presetSelect">Receta</label>
+          <select id="presetSelect" aria-label="Elegir receta"></select>
+          <button id="presetSaveBtn" type="button" title="Guardar ajustes actuales como receta">Guardar…</button>
+          <button id="presetDeleteBtn" type="button" title="Eliminar receta personalizada actual" disabled>Eliminar</button>
         </div>
         <form class="preset-form" id="presetForm" hidden>
-          <input id="presetName" type="text" maxlength="24" placeholder="配方名称（最多 24 字）" autocomplete="off" aria-label="新配方名称">
-          <button type="submit" class="preset-ok">保存</button>
-          <button type="button" id="presetFormCancel">取消</button>
+          <input id="presetName" type="text" maxlength="24" placeholder="Nombre de receta (máx. 24 caracteres)" autocomplete="off" aria-label="Nombre de la nueva receta">
+          <button type="submit" class="preset-ok">Guardar</button>
+          <button type="button" id="presetFormCancel">Cancelar</button>
         </form>
         <div class="preset-foot">
-          <span class="save-indicator" id="saveIndicator" aria-live="polite"><i aria-hidden="true"></i><span id="saveIndicatorText">设置已自动保存</span></span>
+          <span class="save-indicator" id="saveIndicator" aria-live="polite"><i aria-hidden="true"></i><span id="saveIndicatorText">Ajustes guardados automáticamente</span></span>
         </div>
       </div>
 
       <section class="setting-block">
         <div class="block-head">
           <span class="num">01</span>
-          <h2>尺寸规则</h2>
+          <h2>Regla de tamaño</h2>
           <span class="hint">RESIZE</span>
         </div>
-        <div class="seg seg-mode" id="modeSeg" role="group" aria-label="缩放模式">
-          <button type="button" data-mode="short_edge" class="active">短边</button>
-          <button type="button" data-mode="long_edge">长边</button>
-          <button type="button" data-mode="fit">限定框</button>
-          <button type="button" data-mode="percent">百分比</button>
-          <button type="button" data-mode="none">不缩放</button>
+        <div class="seg seg-mode" id="modeSeg" role="group" aria-label="Modo de redimensionamiento">
+          <button type="button" data-mode="short_edge" class="active">Lado corto</button>
+          <button type="button" data-mode="long_edge">Lado largo</button>
+          <button type="button" data-mode="fit">Recuadro</button>
+          <button type="button" data-mode="percent">Porcentaje</button>
+          <button type="button" data-mode="none">Sin escalar</button>
         </div>
 
         <div class="mode-fields">
           <div class="field" data-mode="short_edge long_edge">
-            <label for="edgeValue" id="edgeLabel">短边目标</label>
+            <label for="edgeValue" id="edgeLabel">Objetivo lado corto</label>
             <div class="input-unit">
               <input id="edgeValue" type="number" min="1" step="1" inputmode="numeric" value="1920" autocomplete="off">
               <span>px</span>
             </div>
-            <div class="chips" id="edgeChips" role="group" aria-label="常用像素"></div>
+            <div class="chips" id="edgeChips" role="group" aria-label="Tamaños habituales"></div>
           </div>
 
           <div class="field" data-mode="fit" hidden>
-            <label>限定在框内（留空 = 不限制）</label>
+            <label>Ajustar dentro del recuadro (vacío = sin límite)</label>
             <div class="fit-inputs">
-              <div class="input-unit"><input id="fitW" type="number" min="1" step="1" inputmode="numeric" placeholder="宽" aria-label="宽度" autocomplete="off"><span>W</span></div>
+              <div class="input-unit"><input id="fitW" type="number" min="1" step="1" inputmode="numeric" placeholder="Ancho" aria-label="Ancho" autocomplete="off"><span>W</span></div>
               <i aria-hidden="true">×</i>
-              <div class="input-unit"><input id="fitH" type="number" min="1" step="1" inputmode="numeric" placeholder="高" aria-label="高度" autocomplete="off"><span>H</span></div>
+              <div class="input-unit"><input id="fitH" type="number" min="1" step="1" inputmode="numeric" placeholder="Alto" aria-label="Alto" autocomplete="off"><span>H</span></div>
             </div>
           </div>
 
           <div class="field" data-mode="percent" hidden>
-            <label for="percentValue">缩放比例</label>
+            <label for="percentValue">Porcentaje de escala</label>
             <div class="input-unit">
               <input id="percentValue" type="number" min="1" max="1000" step="1" inputmode="numeric" value="50" autocomplete="off">
               <span>%</span>
             </div>
-            <div class="chips" id="percentChips" role="group" aria-label="常用比例">
+            <div class="chips" id="percentChips" role="group" aria-label="Proporciones habituales">
               <button type="button" data-val="25">25%</button>
               <button type="button" data-val="50">50%</button>
               <button type="button" data-val="75">75%</button>
             </div>
           </div>
 
-          <p class="field-note" data-mode="none" hidden>不改像素尺寸，只转换格式并剥离 EXIF 等元数据。</p>
+          <p class="field-note" data-mode="none" hidden>Mantiene las dimensiones; solo convierte el formato y elimina EXIF/metadatos.</p>
         </div>
 
         <label class="toggle">
           <input id="noUpscale" type="checkbox" checked>
           <span class="toggle-track" aria-hidden="true"></span>
-          <span class="toggle-text">不放大<small>小于目标时保持原尺寸</small></span>
+          <span class="toggle-text">Sin ampliación<small>Mantener tamaño original si es menor al objetivo</small></span>
         </label>
 
         <div class="specimen" aria-live="polite">
-          <span class="specimen-label">样例 4:3</span>
+          <span class="specimen-label">Ejemplo 4:3</span>
           <span class="specimen-calc"><b>4000 × 3000</b><i aria-hidden="true">→</i><b class="out" id="dimExampleOut">2560 × 1920</b></span>
         </div>
       </section>
@@ -178,163 +193,163 @@
       <section class="setting-block">
         <div class="block-head">
           <span class="num">02</span>
-          <h2>格式与质量</h2>
+          <h2>Formato y calidad</h2>
           <span class="hint">FORMAT</span>
         </div>
-        <div class="format-grid" id="formatSeg" role="radiogroup" aria-label="输出格式">
-          <button type="button" role="radio" aria-checked="true" data-format="keep" class="active"><b>保持</b><small>原格式</small></button>
-          <button type="button" role="radio" aria-checked="false" data-format="jpeg"><b>JPEG</b><small>有损 · 通用</small></button>
-          <button type="button" role="radio" aria-checked="false" data-format="png"><b>PNG</b><small>无损 · 透明</small></button>
-          <button type="button" role="radio" aria-checked="false" data-format="webp"><b>WebP</b><small>有损 · 更小</small></button>
+        <div class="format-grid" id="formatSeg" role="radiogroup" aria-label="Formato de salida">
+          <button type="button" role="radio" aria-checked="true" data-format="keep" class="active"><b>Mantener</b><small>Formato original</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="jpeg"><b>JPEG</b><small>Con pérdida · Universal</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="png"><b>PNG</b><small>Sin pérdida · Transparencia</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="webp"><b>WebP</b><small>Con pérdida · Más pequeño</small></button>
         </div>
 
         <div class="quality-row" id="qualityRow">
           <div class="quality-head">
-            <label for="qualityRange">编码质量</label>
+            <label for="qualityRange">Calidad de codificación</label>
             <output for="qualityRange" id="qualityOut">82</output>
           </div>
           <input id="qualityRange" type="range" min="1" max="100" step="1" value="82">
-          <div class="quality-scale"><span>更小体积</span><span>更高画质</span></div>
-          <p class="field-note" id="qualityNote">JPEG / WebP 使用此质量；PNG 始终无损。</p>
+          <div class="quality-scale"><span>Archivo más pequeño</span><span>Mejor calidad</span></div>
+          <p class="field-note" id="qualityNote">Se usa para JPEG / WebP; PNG siempre es sin pérdida.</p>
         </div>
 
         <div class="png-row" id="pngRow" hidden>
-          <label for="pngCompression">PNG 压缩</label>
-          <select id="pngCompression" aria-label="PNG 压缩档位">
-            <option value="default">标准（均衡）</option>
-            <option value="fast">快速（编码更快，体积略大）</option>
-            <option value="best">最小体积（编码较慢）</option>
+          <label for="pngCompression">Compresión PNG</label>
+          <select id="pngCompression" aria-label="Nivel de compresión PNG">
+            <option value="default">Predeterminado (equilibrado)</option>
+            <option value="fast">Rápido (más rápido, algo más grande)</option>
+            <option value="best">Mínimo tamaño (más lento)</option>
           </select>
         </div>
 
         <div class="bg-row" id="bgRow">
-          <label for="bgColor">透明区域填底</label>
+          <label for="bgColor">Rellenar transparencia</label>
           <div class="color-field">
             <input id="bgColor" type="color" value="#ffffff">
             <span id="bgHex">#FFFFFF</span>
-            <small>仅在输出 JPEG 时生效</small>
+            <small>Solo aplica a salida JPEG</small>
           </div>
         </div>
 
         <div class="engine-row">
           <div class="quality-head">
-            <label>处理引擎</label>
-            <span class="engine-hint" id="engineHint">原生优先 · 失败回退 WASM</span>
+            <label>Motor de procesamiento</label>
+            <span class="engine-hint" id="engineHint">Nativo primero · respaldo WASM</span>
           </div>
-          <div class="seg seg-engine" id="engineSeg" role="group" aria-label="处理引擎">
-            <button type="button" data-engine="auto" class="active">自动 · 原生优先</button>
-            <button type="button" data-engine="wasm">精细 · Lanczos3</button>
+          <div class="seg seg-engine" id="engineSeg" role="group" aria-label="Motor de procesamiento">
+            <button type="button" data-engine="auto" class="active">Auto · Nativo primero</button>
+            <button type="button" data-engine="wasm">Preciso · Lanczos3</button>
           </div>
-          <p class="field-note" id="engineNote">自动模式优先调用浏览器原生编解码（更快、更省内存），TIFF 或原生失败时自动回退到 WASM Lanczos3。</p>
+          <p class="field-note" id="engineNote">Auto usa primero los códecs nativos (más rápido y ligero); TIFF o fallos nativos recurren a WASM Lanczos3.</p>
         </div>
       </section>
 
       <section class="setting-block">
         <div class="block-head">
           <span class="num">03</span>
-          <h2>输出位置</h2>
+          <h2>Ubicación de salida</h2>
           <span class="hint">OUTPUT</span>
         </div>
-        <div class="out-options" id="outputSeg" role="radiogroup" aria-label="输出位置">
+        <div class="out-options" id="outputSeg" role="radiogroup" aria-label="Ubicación de salida">
           <label class="out-card">
             <input type="radio" name="outputMode" value="same" checked>
-            <span><b>同目录</b><small>原图旁边，加后缀</small></span>
+            <span><b>Misma carpeta</b><small>Junto a los originales, con sufijo</small></span>
           </label>
           <label class="out-card">
             <input type="radio" name="outputMode" value="subfolder">
-            <span><b>子文件夹</b><small>集中收纳，不弄乱原图</small></span>
+            <span><b>Subcarpeta</b><small>Agrupadas, originales intactos</small></span>
           </label>
         </div>
 
         <div class="field-row" id="subfolderRow" hidden>
-          <label for="subfolderName">子文件夹名</label>
+          <label for="subfolderName">Nombre de subcarpeta</label>
           <input id="subfolderName" type="text" value="resized" spellcheck="false" autocomplete="off">
         </div>
 
         <div class="field-row">
-          <label for="suffixInput">文件名后缀</label>
+          <label for="suffixInput">Sufijo del archivo</label>
           <div class="suffix-field">
             <input id="suffixInput" type="text" value="_1920" spellcheck="false" autocomplete="off">
-            <button type="button" id="suffixReset" title="按当前规则自动生成后缀">自动</button>
+            <button type="button" id="suffixReset" title="Generar sufijo según la regla actual">Auto</button>
           </div>
         </div>
 
         <label class="toggle">
           <input id="recursiveToggle" type="checkbox">
           <span class="toggle-track" aria-hidden="true"></span>
-          <span class="toggle-text">包含子文件夹<small>递归读取，并保持目录结构</small></span>
+          <span class="toggle-text">Incluir subcarpetas<small>Lectura recursiva y conservar estructura</small></span>
         </label>
 
-        <p class="field-note">重名自动追加 <code>_1</code>、<code>_2</code>，绝不覆盖已有文件。</p>
+        <p class="field-note">Los duplicados reciben <code>_1</code>, <code>_2</code> ; los archivos existentes nunca se sobrescriben.</p>
       </section>
 
       </div>
 
       <section class="action-block">
         <button id="startBtn" class="btn-primary btn-start" type="button" disabled>
-          <span class="btn-label" id="startLabel">开始处理</span>
-          <span class="btn-count" id="startCount">0 张</span>
+          <span class="btn-label" id="startLabel">Iniciar procesamiento</span>
+          <span class="btn-count" id="startCount">0 imágenes</span>
         </button>
-        <button id="cancelBtn" class="btn-ghost btn-cancel" type="button" hidden>停止处理</button>
+        <button id="cancelBtn" class="btn-ghost btn-cancel" type="button" hidden>Detener procesamiento</button>
         <div class="action-meta">
-          <span id="actionSummary">选择文件夹后开始</span>
-          <button id="resetBtn" class="link-btn" type="button">恢复默认</button>
+          <span id="actionSummary">Elige una carpeta para comenzar</span>
+          <button id="resetBtn" class="link-btn" type="button">Restablecer valores</button>
         </div>
         <div class="cache-line">
-          <span id="cacheInfo">缩略图缓存：0 B</span>
-          <button id="clearCacheBtn" class="link-btn" type="button" disabled>清除缓存</button>
+          <span id="cacheInfo">Caché de miniaturas: 0 B</span>
+          <button id="clearCacheBtn" class="link-btn" type="button" disabled>Limpiar caché</button>
         </div>
       </section>
     </aside>
 
     <!-- ============================= 舞台 ============================= -->
-    <section class="stage" aria-label="图片列表">
+    <section class="stage" aria-label="Lista de imágenes">
       <div class="stage-head">
         <div class="folder-area">
-          <span class="folder-label">当前文件夹</span>
-          <div class="folder-name" id="folderName">尚未选择</div>
+          <span class="folder-label">Carpeta actual</span>
+          <div class="folder-name" id="folderName">Sin seleccionar</div>
         </div>
         <div class="stage-stats" aria-live="polite">
-          <div><b id="statTotal">0</b><small>图片</small></div>
-          <div><b id="statSelected">0</b><small>已选</small></div>
-          <div><b id="statSize">0 B</b><small>已选原图</small></div>
+          <div><b id="statTotal">0</b><small>Imágenes</small></div>
+          <div><b id="statSelected">0</b><small>Seleccionadas</small></div>
+          <div><b id="statSize">0 B</b><small>Originales seleccionados</small></div>
         </div>
         <div class="stage-actions">
-          <div class="view-seg" id="viewSeg" role="group" aria-label="显示方式" hidden>
-            <button type="button" data-view="grid" class="active" aria-pressed="true" title="缩略图（封面墙）">
+          <div class="view-seg" id="viewSeg" role="group" aria-label="Modo de vista" hidden>
+            <button type="button" data-view="grid" class="active" aria-pressed="true" title="Miniaturas (hoja de contactos)">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/><rect x="9.5" y="9.5" width="5" height="5"/></svg>
-              <span>缩略图</span>
+              <span>Miniaturas</span>
             </button>
-            <button type="button" data-view="list" aria-pressed="false" title="列表（账本视图）">
+            <button type="button" data-view="list" aria-pressed="false" title="Lista (vista de registro)">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h12"/></svg>
-              <span>列表</span>
+              <span>Lista</span>
             </button>
           </div>
-          <button id="rescanBtn" class="btn-ghost" type="button" hidden>重新扫描</button>
-          <button id="changeFolderBtn" class="btn-ghost" type="button" hidden>更换文件夹</button>
-          <button id="exportAgainBtn" class="btn-ghost" type="button" hidden>导出结果</button>
+          <button id="rescanBtn" class="btn-ghost" type="button" hidden>Volver a escanear</button>
+          <button id="changeFolderBtn" class="btn-ghost" type="button" hidden>Cambiar carpeta</button>
+          <button id="exportAgainBtn" class="btn-ghost" type="button" hidden>Exportar resultados</button>
         </div>
       </div>
 
       <div class="summary-banner" id="summaryBanner" hidden role="status">
-        <div class="summary-stamp" id="summaryStamp">完成</div>
+        <div class="summary-stamp" id="summaryStamp">Listo</div>
         <div class="summary-text" id="summaryText"></div>
         <div class="summary-actions" id="summaryActions" hidden>
-          <button id="exportZipBtn" class="summary-btn" type="button">下载 ZIP</button>
-          <button id="shareZipBtn" class="summary-btn summary-btn-ghost" type="button" hidden>分享</button>
+          <button id="exportZipBtn" class="summary-btn" type="button">Descargar ZIP</button>
+          <button id="shareZipBtn" class="summary-btn summary-btn-ghost" type="button" hidden>Compartir</button>
         </div>
-        <button class="summary-close" id="summaryClose" type="button" aria-label="关闭摘要">×</button>
+        <button class="summary-close" id="summaryClose" type="button" aria-label="Cerrar resumen">×</button>
       </div>
 
       <div class="progress-panel" id="progressPanel" hidden>
         <div class="progress-top">
-          <span class="progress-label"><i class="spinner" aria-hidden="true"></i><span id="progressLabel">准备中…</span></span>
+          <span class="progress-label"><i class="spinner" aria-hidden="true"></i><span id="progressLabel">Preparando…</span></span>
           <span id="progressCount">0 / 0</span>
         </div>
         <div class="progress-track" id="progressTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="progressLabel"><div class="progress-fill" id="progressFill"></div></div>
         <div class="progress-bottom">
           <span id="progressFile">—</span>
-          <button id="cancelBtnMain" class="link-btn danger" type="button" hidden>停止</button>
+          <button id="cancelBtnMain" class="link-btn danger" type="button" hidden>Detener</button>
         </div>
       </div>
 
@@ -346,12 +361,12 @@
         <table class="ledger">
           <thead>
             <tr>
-              <th class="col-check"><label class="check"><input id="selectAll" type="checkbox" aria-label="全选"><span></span></label></th>
-              <th class="col-file">文件</th>
-              <th class="col-dims">原始尺寸</th>
-              <th class="col-dims">输出尺寸</th>
-              <th class="col-size">体积</th>
-              <th class="col-status">状态</th>
+              <th class="col-check"><label class="check"><input id="selectAll" type="checkbox" aria-label="Seleccionar todo"><span></span></label></th>
+              <th class="col-file">Archivo</th>
+              <th class="col-dims">Tamaño original</th>
+              <th class="col-dims">Tamaño de salida</th>
+              <th class="col-size">Tamaño</th>
+              <th class="col-status">Estado</th>
             </tr>
           </thead>
           <tbody id="fileRows"></tbody>
@@ -377,47 +392,47 @@
         </div>
         <div class="empty-copy">
           <p class="eyebrow"><span>START HERE</span><span>01</span></p>
-          <h2 id="emptyTitle">先把一个文件夹<br>放到台面上。</h2>
-          <p id="emptyIntro">选择图片所在的目录。我们只读取其中的图片，处理结果写回同目录或子文件夹——全程在本机浏览器内完成。</p>
+          <h2 id="emptyTitle">Coloca una carpeta<br>sobre la mesa.</h2>
+          <p id="emptyIntro">Elige la carpeta con tus imágenes. Solo leemos fotos y escribimos resultados en la misma carpeta o una subcarpeta, todo en tu navegador.</p>
           <div class="empty-actions">
             <div class="empty-mode" id="dirModeActions">
               <button id="pickBtn" class="btn-primary btn-large" type="button">
-                <span>选择图片文件夹</span><span class="arrow" aria-hidden="true">↗</span>
+                <span>Elegir carpeta de imágenes</span><span class="arrow" aria-hidden="true">↗</span>
               </button>
-              <button id="resumeBtn" class="btn-ghost btn-resume" type="button" hidden>继续上次文件夹：<b id="resumeName"></b></button>
+              <button id="resumeBtn" class="btn-ghost btn-resume" type="button" hidden>Reanudar última carpeta:<b id="resumeName"></b></button>
               <div class="recent-list" id="recentList" hidden></div>
-              <button id="importModeBtn" class="link-btn empty-switch" type="button">或导入图片文件（手机 / 平板模式，不写回原目录）</button>
+              <button id="importModeBtn" class="link-btn empty-switch" type="button">O importar archivos de imagen (modo móvil/tablet, sin escritura)</button>
             </div>
             <div class="empty-mode" id="importModeActions" hidden>
               <input id="fileInput" type="file" multiple accept="image/*,.tif,.tiff" hidden>
               <button id="importPickBtn" class="btn-primary btn-large" type="button">
-                <span>选择图片导入</span><span class="arrow" aria-hidden="true">↗</span>
+                <span>Elegir imágenes para importar</span><span class="arrow" aria-hidden="true">↗</span>
               </button>
-              <p class="import-note">适合手机、平板与无法写入目录的浏览器：导入 → 处理 → 导出 ZIP 或分享，不改动原文件。</p>
-              <button id="dirModeBtn" class="link-btn empty-switch" type="button">改用桌面文件夹模式（写回原目录）</button>
+              <p class="import-note">Para móviles, tablets y navegadores sin escritura: importar → procesar → exportar ZIP o compartir, originales intactos.</p>
+              <button id="dirModeBtn" class="link-btn empty-switch" type="button">Cambiar a modo carpeta de escritorio (escribir resultados)</button>
             </div>
           </div>
           <ul class="empty-notes" id="emptyNotes">
-            <li>需要桌面版 Chrome / Edge（支持目录读写）</li>
-            <li>图片只在本机处理，不会上传；缩略图、预览、图片信息、EXIF 与高清瓦片缓存保存在浏览器本地，可随时清除</li>
-            <li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>
+            <li>Requiere Chrome / Edge de escritorio (lectura/escritura de carpetas)</li>
+            <li>Las imágenes se procesan localmente y nunca se suben; las cachés de miniaturas, vistas previas, información, EXIF y teselas HD quedan en tu navegador y pueden borrarse cuando quieras</li>
+            <li>Admite JPG · PNG · WebP · BMP · GIF · TIFF</li>
           </ul>
         </div>
       </div>
     </section>
 
     <!-- ============================= 检视窗 ============================= -->
-    <aside class="panel inspector" id="inspectorPanel" aria-label="预览与 EXIF">
+    <aside class="panel inspector" id="inspectorPanel" aria-label="Vista previa y EXIF">
       <div class="panel-head">
-        <span class="panel-title">检视窗</span>
+        <span class="panel-title">Inspector</span>
         <span class="panel-code">PREVIEW / EXIF</span>
-        <button class="sheet-close" id="inspectorSheetClose" type="button">完成</button>
+        <button class="sheet-close" id="inspectorSheetClose" type="button">Listo</button>
       </div>
       <div class="inspector-scroll">
-      <div class="preview-frame" id="previewFrame" tabindex="0" role="button" aria-label="打开大图预览" data-loading-label="显影中…">
+      <div class="preview-frame" id="previewFrame" tabindex="0" role="button" aria-label="Abrir vista grande" data-loading-label="Revelando…">
         <div class="preview-empty" id="previewEmpty">
           <span class="frame-no">FRAME 00</span>
-          <p id="previewEmptyText">点选任意文件<br>在这里查看样张</p>
+          <p id="previewEmptyText">Selecciona cualquier imagen<br>para ver una vista previa</p>
         </div>
         <img id="previewImg" alt="" hidden>
         <span class="crop tl" aria-hidden="true"></span>
@@ -429,17 +444,17 @@
         <div class="preview-name" id="previewName"></div>
         <div class="preview-path" id="previewPath"></div>
         <dl class="preview-dl">
-          <div><dt>原始</dt><dd id="pvOrig">—</dd></div>
-          <div><dt>输出</dt><dd id="pvOut">—</dd></div>
-          <div><dt>格式</dt><dd id="pvFmt">—</dd></div>
-          <div><dt>文件名</dt><dd id="pvFile" class="mono">—</dd></div>
-          <div id="pvResultRow" hidden><dt>结果</dt><dd id="pvResult">—</dd></div>
+          <div><dt>Original</dt><dd id="pvOrig">—</dd></div>
+          <div><dt>Salida</dt><dd id="pvOut">—</dd></div>
+          <div><dt>Formato</dt><dd id="pvFmt">—</dd></div>
+          <div><dt>Nombre de archivo</dt><dd id="pvFile" class="mono">—</dd></div>
+          <div id="pvResultRow" hidden><dt>Resultado</dt><dd id="pvResult">—</dd></div>
         </dl>
-        <div class="preview-stamp" id="pvStamp" hidden>完成</div>
-        <section class="exif-panel" id="exifPanel" aria-label="EXIF 元数据">
+        <div class="preview-stamp" id="pvStamp" hidden>Listo</div>
+        <section class="exif-panel" id="exifPanel" aria-label="Metadatos EXIF">
           <div class="exif-head">
-            <h3>EXIF 元数据</h3>
-            <button id="exifToggle" class="link-btn" type="button" hidden>收起</button>
+            <h3>Metadatos EXIF</h3>
+            <button id="exifToggle" class="link-btn" type="button" hidden>Contraer</button>
           </div>
           <div class="exif-body" id="exifBody"></div>
           <p class="exif-note" id="exifNote"></p>
@@ -450,24 +465,24 @@
   </main>
 
   <footer class="footer">
-    <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
-    <span>无网络请求 · 无遥测 · 图片不离开本机</span>
+    <span>IMGRESIZER WEB — Herramienta WASM de un solo archivo</span>
+    <span>Sin solicitudes de red · Sin telemetría · Imágenes locales</span>
     <span>Chrome / Edge · File System Access API</span>
-    <span class="app-version" id="appVersion">v0.1.4</span>
+    <span class="app-version" id="appVersion">v0.1.5</span>
   </footer>
 </div>
 
 <div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
 
-<nav class="mobile-bar" id="mobileBar" aria-label="快捷操作" hidden>
-  <button id="mobileSettingsBtn" type="button" class="mb-btn">设置</button>
-  <button id="mobileInfoBtn" type="button" class="mb-btn" disabled>信息</button>
-  <button id="mobileExportBtn" type="button" class="mb-btn" hidden>导出 <b id="mobileExportCount">0</b></button>
-  <button id="mobileStartBtn" type="button" class="mb-btn mb-primary" disabled>开始 <b id="mobileStartCount">0</b></button>
+<nav class="mobile-bar" id="mobileBar" aria-label="Acciones rápidas" hidden>
+  <button id="mobileSettingsBtn" type="button" class="mb-btn">Ajustes</button>
+  <button id="mobileInfoBtn" type="button" class="mb-btn" disabled>Info</button>
+  <button id="mobileExportBtn" type="button" class="mb-btn" hidden>Exportar <b id="mobileExportCount">0</b></button>
+  <button id="mobileStartBtn" type="button" class="mb-btn mb-primary" disabled>Iniciar <b id="mobileStartCount">0</b></button>
 </nav>
 
 <!-- ============================= 大图预览 ============================= -->
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="大图预览">
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Visor de imágenes">
   <div class="lb-shell">
     <header class="lb-head">
       <div class="lb-title">
@@ -478,38 +493,38 @@
         </div>
       </div>
       <div class="lb-tools">
-        <div class="lb-compare" id="lbCompare" hidden role="group" aria-label="对比原图与输出">
-          <button type="button" data-lb-src="orig" class="active">原图</button>
-          <button type="button" data-lb-src="out">输出结果</button>
+        <div class="lb-compare" id="lbCompare" hidden role="group" aria-label="Comparar original y salida">
+          <button type="button" data-lb-src="orig" class="active">Original</button>
+          <button type="button" data-lb-src="out">Resultado</button>
         </div>
-        <div class="lb-zoom" role="group" aria-label="缩放">
-          <button type="button" id="lbZoomOut" aria-label="缩小" title="缩小 (−)">−</button>
-          <button type="button" id="lbZoomFit" title="适应窗口 (0)">适应</button>
-          <button type="button" id="lbZoom100" title="原始像素 (1)">100%</button>
-          <button type="button" id="lbZoomIn" aria-label="放大" title="放大 (+)">+</button>
-          <span class="lb-zoom-label" id="lbZoomLabel">适应</span>
+        <div class="lb-zoom" role="group" aria-label="Zoom">
+          <button type="button" id="lbZoomOut" aria-label="Alejar" title="Alejar (−)">−</button>
+          <button type="button" id="lbZoomFit" title="Ajustar a ventana (0)">Ajustar</button>
+          <button type="button" id="lbZoom100" title="Píxeles reales (1)">100%</button>
+          <button type="button" id="lbZoomIn" aria-label="Acercar" title="Acercar (+)">+</button>
+          <span class="lb-zoom-label" id="lbZoomLabel">Ajustar</span>
         </div>
-        <button id="lbClose" class="lb-close" type="button" aria-label="关闭大图预览">×</button>
+        <button id="lbClose" class="lb-close" type="button" aria-label="Cerrar visor">×</button>
       </div>
     </header>
     <div class="lb-stage" id="lbStage">
-      <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="上一张">‹</button>
+      <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="Imagen anterior">‹</button>
       <div class="lb-viewport" id="lbViewport">
-        <img id="lbImg" alt="图片预览" draggable="false" hidden>
-        <canvas id="lbCanvas" hidden role="img" aria-label="图片预览"></canvas>
-        <canvas id="lb2dCanvas" hidden role="img" aria-label="高清瓦片预览"></canvas>
+        <img id="lbImg" alt="Vista previa" draggable="false" hidden>
+        <canvas id="lbCanvas" hidden role="img" aria-label="Vista previa"></canvas>
+        <canvas id="lb2dCanvas" hidden role="img" aria-label="Vista previa de teselas HD"></canvas>
         <div class="lb-placeholder" id="lbPlaceholder" hidden></div>
-        <div class="lb-spinner" id="lbSpinner" hidden role="status" aria-live="polite"><i class="spinner"></i> 显影中…</div>
-        <div class="lb-tile-loading" id="lbTileLoading" hidden role="status"><i class="spinner" aria-hidden="true"></i><span id="lbTileLoadingText">高清加载中…</span></div>
+        <div class="lb-spinner" id="lbSpinner" hidden role="status" aria-live="polite"><i class="spinner"></i> Revelando…</div>
+        <div class="lb-tile-loading" id="lbTileLoading" hidden role="status"><i class="spinner" aria-hidden="true"></i><span id="lbTileLoadingText">Cargando detalle HD…</span></div>
       </div>
-      <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张">›</button>
-      <div class="lb-hint" id="lbHint">滚轮缩放 · 拖动平移 · 双击切换 100% · 单击空白处关闭 · ← → 切换 · Esc 关闭</div>
+      <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="Imagen siguiente">›</button>
+      <div class="lb-hint" id="lbHint">Rueda para zoom · Arrastrar para mover · Doble clic para 100% · Clic en vacío para cerrar · ← → navegar · Esc cerrar</div>
     </div>
     <footer class="lb-foot">
       <div class="lb-caption" id="lbCaption"></div>
       <div class="lb-actions">
-        <button id="lbInfoBtn" class="lb-btn" type="button">EXIF 信息</button>
-        <button id="lbSelectBtn" class="lb-btn" type="button">勾选此图</button>
+        <button id="lbInfoBtn" class="lb-btn" type="button">Info EXIF</button>
+        <button id="lbSelectBtn" class="lb-btn" type="button">Seleccionar esta imagen</button>
       </div>
     </footer>
   </div>
@@ -520,7 +535,7 @@
 <script id="wasm-b64" type="application/octet-stream" data-src="../assets/core.6674aa73a6.wasm"></script>
 <script id="thumb-worker-src" type="text/plain" data-src="../assets/thumb-worker.14037c2fc3.js"></script>
 <script id="worker-src" type="text/plain" data-src="../assets/worker.fa0f688b4c.js"></script>
-<script src="../assets/i18n.e7fbad9841.js"></script>
+<script src="../assets/i18n.71b622a42c.js"></script>
 <script src="../assets/app.d666dad7c3.js"></script>
 </body>
 </html>

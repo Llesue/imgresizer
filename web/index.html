@@ -6,6 +6,21 @@
 <meta name="color-scheme" content="light">
 <title>ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF</title>
 <!--__SEO_HEAD__-->
+<script>
+(function () {
+  var forced = window.__IMGRESIZER_LANG__ || "";
+  var requested = forced;
+  if (!requested) {
+    try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
+  }
+  if (!requested) { try { requested = localStorage.getItem("imgresizer-lang") || ""; } catch (_) { /* ignore */ } }
+  var raw = String(requested || "").trim().toLowerCase();
+  if (!raw || raw === "auto") raw = String(navigator.language || navigator.userLanguage || "en").toLowerCase();
+  var lang = raw.indexOf("zh") === 0 ? "zh-CN" : raw.indexOf("es") === 0 ? "es" : "en";
+  var staticLang = (document.documentElement && document.documentElement.lang) || "zh-CN";
+  if (lang !== staticLang) document.documentElement.classList.add("i18n-boot");
+})();
+</script>
 <style>/*__FONTS_CSS__*/</style>
 <style>/*__CSS__*/</style>
 </head>
@@ -426,7 +441,7 @@
     <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
     <span>无网络请求 · 无遥测 · 图片不离开本机</span>
     <span>Chrome / Edge · File System Access API</span>
-    <span class="app-version" id="appVersion">v0.1.4</span>
+    <span class="app-version" id="appVersion">v0.1.5</span>
   </footer>
 </div>
 

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -17,7 +18,7 @@ if (!process.env.SITE_URL) {
   console.warn("[build] SITE_URL is not set; build-time SEO/sitemap URLs use the placeholder origin https://imgresizer.example.com");
 }
 const SEO = JSON.parse(fs.readFileSync(path.join(web, "seo.json"), "utf8"));
-const APP_VERSION = "0.1.4";
+const APP_VERSION = "0.1.5";
 const LANG_PAGES = [
   { lang: "zh-CN", out: "index.html", pageUrl: `${SITE_URL}/`, forced: true },
   { lang: "en", out: "en/index.html", pageUrl: `${SITE_URL}/en/`, forced: true },
@@ -95,6 +96,10 @@ fs.mkdirSync(dist, { recursive: true });
 const read = (p) => fs.readFileSync(p, "utf8");
 const readOpt = (p) => (fs.existsSync(p) ? read(p) : "");
 
+const require = createRequire(import.meta.url);
+// Same dictionary the browser runtime uses (i18n.js exports it under Node).
+const I18N_DICT = require(path.join(web, "i18n.js"));
+const I18N_ATTR_NAMES = ["title", "aria-label", "placeholder", "aria-pressed", "alt", "data-loading-label"];
 const rawHtml = read(path.join(web, "index.html"));
 const css = read(path.join(web, "style.css"));
 const fonts = readOpt(path.join(web, "fonts.css"));
@@ -130,6 +135,98 @@ html = inject(html, "__WASM_BASE64__", wasmB64);
 
 const htmlEsc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const jsonForScript = (value) => JSON.stringify(value).replace(/</g, "\\u003c");
+
+// Build-time equivalent of browser I18N.apply() for static body text/attrs.
+// Localized pages are served already translated so first paint never shows
+// the Chinese source template before external scripts arrive.
+function decodeHtmlEntities(text) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0" };
+  return String(text).replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (match, code) => {
+    if (code[0] === "#") {
+      const n = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : match;
+    }
+    return named[code.toLowerCase()] || match;
+  });
+}
+const escapeHtmlText = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escapeHtmlAttr = (s) => escapeHtmlText(s).replace(/"/g, "&quot;");
+function translateDictEntry(text, idx) {
+  const key = decodeHtmlEntities(text);
+  if (!Object.prototype.hasOwnProperty.call(I18N_DICT, key)) return null;
+  const entry = I18N_DICT[key];
+  return Array.isArray(entry) && typeof entry[idx] === "string" ? entry[idx] : null;
+}
+function translateStaticText(raw, idx) {
+  const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(raw);
+  if (!m || !m[2]) return raw;
+  const translated = translateDictEntry(m[2], idx);
+  if (translated == null) return raw;
+  return m[1] + escapeHtmlText(translated) + m[3];
+}
+function translateStaticTag(tag, idx) {
+  const names = I18N_ATTR_NAMES.join("|");
+  const re = new RegExp(`(\\s(?:${names})\\s*=\\s*)(?:"([^"]*)"|'([^']*)')`, "gi");
+  return tag.replace(re, (match, prefix, dq, sq) => {
+    const raw = dq !== undefined ? dq : sq;
+    const translated = translateDictEntry(raw, idx);
+    if (translated == null) return match;
+    const quote = dq !== undefined ? '"' : "'";
+    const encoded = quote === '"' ? escapeHtmlAttr(translated) : escapeHtmlText(translated).replace(/'/g, "&#39;");
+    return prefix + quote + encoded + quote;
+  });
+}
+function translateStaticFragment(fragment, idx) {
+  let out = "";
+  let i = 0;
+  while (i < fragment.length) {
+    const lt = fragment.indexOf("<", i);
+    if (lt < 0) { out += translateStaticText(fragment.slice(i), idx); break; }
+    if (lt > i) out += translateStaticText(fragment.slice(i, lt), idx);
+    if (fragment.startsWith("<!--", lt)) {
+      const end = fragment.indexOf("-->", lt + 4);
+      const j = end < 0 ? fragment.length : end + 3;
+      out += fragment.slice(lt, j);
+      i = j;
+      continue;
+    }
+    let quote = "";
+    let j = lt + 1;
+    for (; j < fragment.length; j++) {
+      const ch = fragment[j];
+      if (quote) { if (ch === quote) quote = ""; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === ">") break;
+    }
+    if (j >= fragment.length) { out += fragment.slice(lt); break; }
+    const tag = fragment.slice(lt, j + 1);
+    const nameMatch = /^<\s*\/?\s*([a-zA-Z0-9:-]+)/.exec(tag);
+    const tagName = nameMatch ? nameMatch[1].toLowerCase() : "";
+    if (tagName === "script" || tagName === "style" || tagName === "textarea" || tagName === "title") {
+      const closeRe = new RegExp(`</\\s*${tagName}\\s*>`, "ig");
+      closeRe.lastIndex = j + 1;
+      const closeMatch = closeRe.exec(fragment);
+      const end = closeMatch ? closeMatch.index + closeMatch[0].length : fragment.length;
+      out += fragment.slice(lt, end);
+      i = end;
+      continue;
+    }
+    out += /^<\s*\//.test(tag) ? tag : translateStaticTag(tag, idx);
+    i = j + 1;
+  }
+  return out;
+}
+function translateStaticBody(htmlText, lang) {
+  const idx = lang === "en" ? 0 : lang === "es" ? 1 : -1;
+  if (idx < 0) return htmlText;
+  const bodyOpen = htmlText.indexOf("<body");
+  const openEnd = bodyOpen < 0 ? -1 : htmlText.indexOf(">", bodyOpen);
+  const closeStart = htmlText.lastIndexOf("</body>");
+  if (openEnd < 0 || closeStart <= openEnd) return htmlText;
+  return htmlText.slice(0, openEnd + 1)
+    + translateStaticFragment(htmlText.slice(openEnd + 1, closeStart), idx)
+    + htmlText.slice(closeStart);
+}
 
 const faviconUri = `data:image/svg+xml;base64,${fs.readFileSync(path.join(web, "favicon.svg")).toString("base64")}`;
 const shotPath = path.join(root, "docs/screenshot.png");
@@ -228,6 +325,7 @@ function renderPage(page) {
   let out = inject(base, "<!--__SEO_HEAD__-->", renderSeoHead(page.lang, page.pageUrl, page.forced));
   out = out.replace(/<html lang="[^"]*">/, `<html lang="${page.lang}">`);
   out = out.replace(/<title>[^<]*<\/title>/, `<title>${htmlEsc(meta.title)}</title>`);
+  out = translateStaticBody(out, page.lang);
   if (split) {
     const prefix = page.out.includes("/") ? "../" : "";
     const url = (u) => prefix + u.replace(/^\//, "");

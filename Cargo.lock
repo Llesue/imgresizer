@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "imgresizer-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fast_image_resize",
  "image",

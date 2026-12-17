@@ -648,6 +648,13 @@
     "图像像素数据不完整": ["Incomplete image pixel data", "Datos de píxeles incompletos"]
   };
 
+  // Build script (Node) imports the same dictionary to pre-render localized
+  // HTML bodies; the browser path has no `module` global.
+  if (typeof window === "undefined" && typeof module === "object" && module.exports) {
+    module.exports = D;
+    return;
+  }
+
   const LANG_KEY = "imgresizer-lang";
   const SUPPORTED = { zh: "zh-CN", "zh-cn": "zh-CN", "zh-CN": "zh-CN", en: "en", es: "es", auto: "" };
 
@@ -820,4 +827,18 @@
       }
     },
   };
+
+  // Apply as soon as the dictionary is available at the end of <body>; do not
+  // wait for app.js init or split-asset worker preloads. This runs before the
+  // browser's first paint, and removes the early-boot hide class used when the
+  // static HTML language differs from the resolved runtime language.
+  function bootI18n() {
+    try {
+      apply(document);
+      if (window.I18N && window.I18N.markActive) window.I18N.markActive();
+    } catch (_) { /* i18n is best-effort */ }
+    try { document.documentElement.classList.remove("i18n-boot"); } catch (_) { /* ignore */ }
+  }
+  if (document.body) bootI18n();
+  else document.addEventListener("DOMContentLoaded", bootI18n, { once: true });
 })();
