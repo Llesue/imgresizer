@@ -93,7 +93,7 @@
           <h2>尺寸规则</h2>
           <span class="hint">RESIZE</span>
         </div>
-        <div class="seg seg-mode" id="modeSeg" role="tablist" aria-label="缩放模式">
+        <div class="seg seg-mode" id="modeSeg" role="group" aria-label="缩放模式">
           <button type="button" data-mode="short_edge" class="active">短边</button>
           <button type="button" data-mode="long_edge">长边</button>
           <button type="button" data-mode="fit">限定框</button>
@@ -108,15 +108,15 @@
               <input id="edgeValue" type="number" min="1" step="1" inputmode="numeric" value="1920" autocomplete="off">
               <span>px</span>
             </div>
-            <div class="chips" id="edgeChips" aria-label="常用像素"></div>
+            <div class="chips" id="edgeChips" role="group" aria-label="常用像素"></div>
           </div>
 
           <div class="field" data-mode="fit" hidden>
             <label>限定在框内（留空 = 不限制）</label>
             <div class="fit-inputs">
-              <div class="input-unit"><input id="fitW" type="number" min="1" step="1" inputmode="numeric" placeholder="宽" autocomplete="off"><span>W</span></div>
+              <div class="input-unit"><input id="fitW" type="number" min="1" step="1" inputmode="numeric" placeholder="宽" aria-label="宽度" autocomplete="off"><span>W</span></div>
               <i aria-hidden="true">×</i>
-              <div class="input-unit"><input id="fitH" type="number" min="1" step="1" inputmode="numeric" placeholder="高" autocomplete="off"><span>H</span></div>
+              <div class="input-unit"><input id="fitH" type="number" min="1" step="1" inputmode="numeric" placeholder="高" aria-label="高度" autocomplete="off"><span>H</span></div>
             </div>
           </div>
 
@@ -126,7 +126,7 @@
               <input id="percentValue" type="number" min="1" max="1000" step="1" inputmode="numeric" value="50" autocomplete="off">
               <span>%</span>
             </div>
-            <div class="chips" id="percentChips" aria-label="常用比例">
+            <div class="chips" id="percentChips" role="group" aria-label="常用比例">
               <button type="button" data-val="25">25%</button>
               <button type="button" data-val="50">50%</button>
               <button type="button" data-val="75">75%</button>
@@ -155,10 +155,10 @@
           <span class="hint">FORMAT</span>
         </div>
         <div class="format-grid" id="formatSeg" role="radiogroup" aria-label="输出格式">
-          <button type="button" data-format="keep" class="active"><b>保持</b><small>原格式</small></button>
-          <button type="button" data-format="jpeg"><b>JPEG</b><small>有损 · 通用</small></button>
-          <button type="button" data-format="png"><b>PNG</b><small>无损 · 透明</small></button>
-          <button type="button" data-format="webp"><b>WebP</b><small>有损 · 更小</small></button>
+          <button type="button" role="radio" aria-checked="true" data-format="keep" class="active"><b>保持</b><small>原格式</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="jpeg"><b>JPEG</b><small>有损 · 通用</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="png"><b>PNG</b><small>无损 · 透明</small></button>
+          <button type="button" role="radio" aria-checked="false" data-format="webp"><b>WebP</b><small>有损 · 更小</small></button>
         </div>
 
         <div class="quality-row" id="qualityRow">
@@ -285,6 +285,7 @@
           </div>
           <button id="rescanBtn" class="btn-ghost" type="button" hidden>重新扫描</button>
           <button id="changeFolderBtn" class="btn-ghost" type="button" hidden>更换文件夹</button>
+          <button id="exportAgainBtn" class="btn-ghost" type="button" hidden>导出结果</button>
         </div>
       </div>
 
@@ -298,7 +299,7 @@
         <button class="summary-close" id="summaryClose" type="button" aria-label="关闭摘要">×</button>
       </div>
 
-      <div class="progress-panel" id="progressPanel" hidden>
+      <div class="progress-panel" id="progressPanel" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="progressLabel">
         <div class="progress-top">
           <span class="progress-label"><i class="spinner" aria-hidden="true"></i><span id="progressLabel">准备中…</span></span>
           <span id="progressCount">0 / 0</span>
@@ -371,7 +372,7 @@
           </div>
           <ul class="empty-notes" id="emptyNotes">
             <li>需要桌面版 Chrome / Edge（支持目录读写）</li>
-            <li>图片只在本机内存中处理，不会上传</li>
+            <li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li>
             <li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>
           </ul>
         </div>
@@ -386,7 +387,7 @@
         <button class="sheet-close" id="inspectorSheetClose" type="button">完成</button>
       </div>
       <div class="inspector-scroll">
-      <div class="preview-frame" id="previewFrame">
+      <div class="preview-frame" id="previewFrame" tabindex="0" role="button" aria-label="打开大图预览">
         <div class="preview-empty" id="previewEmpty">
           <span class="frame-no">FRAME 00</span>
           <p id="previewEmptyText">点选任意文件<br>在这里查看样张</p>
@@ -425,7 +426,7 @@
     <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
     <span>无网络请求 · 无遥测 · 图片不离开本机</span>
     <span>Chrome / Edge · File System Access API</span>
-    <span class="app-version" id="appVersion">v0.1.0</span>
+    <span class="app-version" id="appVersion">v0.1.1</span>
   </footer>
 </div>
 
@@ -467,10 +468,11 @@
     <div class="lb-stage" id="lbStage">
       <button class="lb-nav lb-prev" id="lbPrev" type="button" aria-label="上一张">‹</button>
       <div class="lb-viewport" id="lbViewport">
-        <img id="lbImg" alt="" draggable="false" hidden>
-        <canvas id="lbCanvas" hidden aria-label="图片预览"></canvas>
+        <img id="lbImg" alt="图片预览" draggable="false" hidden>
+        <canvas id="lbCanvas" hidden role="img" aria-label="图片预览"></canvas>
+        <canvas id="lb2dCanvas" hidden role="img" aria-label="高清瓦片预览"></canvas>
         <div class="lb-placeholder" id="lbPlaceholder" hidden></div>
-        <div class="lb-spinner" id="lbSpinner" hidden><i class="spinner"></i> 显影中…</div>
+        <div class="lb-spinner" id="lbSpinner" hidden role="status" aria-live="polite"><i class="spinner"></i> 显影中…</div>
         <div class="lb-tile-loading" id="lbTileLoading" hidden role="status"><i class="spinner" aria-hidden="true"></i><span id="lbTileLoadingText">高清加载中…</span></div>
       </div>
       <button class="lb-nav lb-next" id="lbNext" type="button" aria-label="下一张">›</button>

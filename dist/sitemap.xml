@@ -1,24 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
-    <loc>https://imgresizer.disboi.com/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.disboi.com/"/>
-    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.disboi.com/en/"/>
-    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.disboi.com/es/"/>
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.disboi.com/"/>
+    <loc>https://imgresizer.example.com/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.example.com/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.example.com/en/"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.example.com/es/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.example.com/"/>
   </url>
   <url>
-    <loc>https://imgresizer.disboi.com/en/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.disboi.com/"/>
-    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.disboi.com/en/"/>
-    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.disboi.com/es/"/>
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.disboi.com/"/>
+    <loc>https://imgresizer.example.com/en/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.example.com/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.example.com/en/"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.example.com/es/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.example.com/"/>
   </url>
   <url>
-    <loc>https://imgresizer.disboi.com/es/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.disboi.com/"/>
-    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.disboi.com/en/"/>
-    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.disboi.com/es/"/>
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.disboi.com/"/>
+    <loc>https://imgresizer.example.com/es/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://imgresizer.example.com/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://imgresizer.example.com/en/"/>
+    <xhtml:link rel="alternate" hreflang="es" href="https://imgresizer.example.com/es/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://imgresizer.example.com/"/>
   </url>
 </urlset>

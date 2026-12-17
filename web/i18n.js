@@ -8,10 +8,10 @@
   const D = {
     "ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF": ["ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover", "ImgResizer — Redimensionar y comprimir imágenes por lotes (local)"],
     "本地图片压印台": ["Local Image Press", "Prensa local de imágenes"],
-    "本地处理 · 0 上传": ["Local processing · 0 uploads", "Proceso local · 0 cargas"],
-    "把大图，压到": ["Resize large photos to", "Redimensiona fotos grandes a"],
+    "本地处理 · 0 上传": ["Local processing · 0 uploads", "Proceso local · 0 subidas"],
+    "把大图，压到": ["Resize large photos to ", "Redimensiona fotos grandes a "],
     "刚好": ["just right", "el tamaño justo"],
-    "的尺寸。": ["the right size.", "ni más ni menos."],
+    "的尺寸。": [" the right size.", " ni más ni menos."],
     "选中一个文件夹，全选，设定规则，剩下的交给浏览器。图片不会离开这台电脑。": ["Pick a folder, select all, set the recipe, and let the browser do the rest. Images never leave this computer.", "Elige una carpeta, selecciona todo, ajusta la receta y deja que el navegador haga el resto. Las imágenes nunca salen de este equipo."],
     "当前处理规则": ["Current recipe", "Receta actual"],
     "当前配方": ["Current recipe", "Receta actual"],
@@ -46,6 +46,9 @@
     "短边目标": ["Short edge target", "Objetivo lado corto"],
     "长边目标": ["Long edge target", "Objetivo lado largo"],
     "常用像素": ["Common pixel sizes", "Tamaños habituales"],
+    "宽度": ["Width", "Ancho"],
+    "高度": ["Height", "Alto"],
+    "打开大图预览": ["Open large preview", "Abrir vista grande"],
     "限定在框内（留空 = 不限制）": ["Fit inside box (blank = unlimited)", "Ajustar dentro del recuadro (vacío = sin límite)"],
     "宽": ["Width", "Ancho"],
     "高": ["Height", "Alto"],
@@ -141,7 +144,7 @@
     "适合手机、平板与无法写入目录的浏览器：导入 → 处理 → 导出 ZIP 或分享，不改动原文件。": ["For phones, tablets and browsers without folder write: import → process → export ZIP or share, originals unchanged.", "Para móviles, tablets y navegadores sin escritura: importar → procesar → exportar ZIP o compartir, originales intactos."],
     "改用桌面文件夹模式（写回原目录）": ["Switch to desktop folder mode (write back)", "Cambiar a modo carpeta de escritorio (escribir resultados)"],
     "需要桌面版 Chrome / Edge（支持目录读写）": ["Requires desktop Chrome / Edge (folder read/write)", "Requiere Chrome / Edge de escritorio (lectura/escritura de carpetas)"],
-    "图片只在本机内存中处理，不会上传": ["Images are processed locally in memory, never uploaded", "Las imágenes se procesan localmente en memoria, nunca se cargan"],
+    "图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除": ["Images are processed locally and never uploaded; thumbnail/preview caches stay in your browser and can be cleared anytime", "Las imágenes se procesan localmente y nunca se suben; la caché de miniaturas/vistas previas queda en tu navegador y puede borrarse cuando quieras"],
     "支持 JPG · PNG · WebP · BMP · GIF · TIFF": ["Supports JPG · PNG · WebP · BMP · GIF · TIFF", "Admite JPG · PNG · WebP · BMP · GIF · TIFF"],
     "适合手机 / 平板 / 无法写入目录的浏览器": ["For phones / tablets / browsers without folder write", "Para móviles / tablets / navegadores sin escritura"],
     "可导出 ZIP，或通过系统分享面板发送": ["Export a ZIP or send via the system share sheet", "Exporta un ZIP o envíalo mediante compartir del sistema"],
@@ -339,6 +342,7 @@
     "全部完成：{ok} 张图片已生成，可下载或分享": ["All done: {ok} images ready to download or share", "Listo: {ok} imágenes listas para descargar o compartir"],
     "全部完成：{ok} 张图片已保存": ["All done: {ok} images saved", "Listo: {ok} imágenes guardadas"],
     "打包中…": ["Packing…", "Empaquetando…"],
+    "打包中… {pct}%": ["Packing… {pct}%", "Empaquetando… {pct}%"],
     "还没有可导出的处理结果": ["No exportable results yet", "Aún no hay resultados para exportar"],
     "已导出 ZIP：{n} 张图片": ["Exported ZIP with {n} images", "ZIP exportado con {n} imágenes"],
     "导出失败：{err}": ["Export failed: {err}", "Falló la exportación: {err}"],
@@ -346,6 +350,10 @@
     "当前环境不支持分享 ZIP 文件，请改用「下载 ZIP」": ["ZIP sharing is unsupported; use Download ZIP", "No se admite compartir ZIP; usa Descargar ZIP"],
     "ImgResizer 导出": ["ImgResizer export", "Exportación de ImgResizer"],
     "已调起系统分享": ["System share sheet opened", "Se abrió compartir del sistema"],
+    "已通过系统分享导出": ["Exported via system share", "Exportado mediante compartir del sistema"],
+    "系统要求重新点击分享，请再次点击「分享」": ["Your browser needs a fresh tap to share; click Share again", "El navegador necesita un toque nuevo para compartir; pulsa Compartir de nuevo"],
+    "导出结果": ["Export results", "Exportar resultados"],
+    "可导出": ["Ready to export", "Listo para exportar"],
     "分享失败：{err}": ["Share failed: {err}", "Falló al compartir: {err}"],
 
     // ---- preview / EXIF panel ----
@@ -555,8 +563,8 @@
     "设置已自动保存{clock}": ["Settings auto-saved{clock}", "Ajustes guardados{clock}"],
     "挑选图片，<br>处理后带走。": ["Pick images,<br>process, take away.", "Elige imágenes,<br>procesa y llévate."],
     "先把一个文件夹<br>放到台面上。": ["Put a folder<br>on the table.", "Coloca una carpeta<br>sobre la mesa."],
-    "<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机内存中处理，不会上传</li><li>可导出 ZIP，或通过系统分享面板发送</li>": ["<li>For phones / tablets / browsers without folder write</li><li>Images are processed locally, never uploaded</li><li>Export ZIP or send via system share</li>", "<li>Para móviles / tablets / navegadores sin escritura</li><li>Imágenes locales, nunca se cargan</li><li>Exporta ZIP o comparte</li>"],
-    "<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机内存中处理，不会上传</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>": ["<li>Requires desktop Chrome / Edge (folder read/write)</li><li>Images are processed locally, never uploaded</li><li>Supports JPG · PNG · WebP · BMP · GIF · TIFF</li>", "<li>Requiere Chrome / Edge de escritorio</li><li>Imágenes locales, nunca se cargan</li><li>Admite JPG · PNG · WebP · BMP · GIF · TIFF</li>"],
+    "<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>可导出 ZIP，或通过系统分享面板发送</li>": ["<li>For phones / tablets / browsers without folder write</li><li>Images are processed locally, never uploaded; caches stay in your browser and can be cleared anytime</li><li>Export ZIP or send via system share</li>", "<li>Para móviles / tablets / navegadores sin escritura</li><li>Las imágenes se procesan localmente y nunca se suben; la caché queda en tu navegador y puede borrarse cuando quieras</li><li>Exporta ZIP o comparte</li>"],
+    "<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>": ["<li>Requires desktop Chrome / Edge (folder read/write)</li><li>Images are processed locally, never uploaded; caches stay in your browser and can be cleared anytime</li><li>Supports JPG · PNG · WebP · BMP · GIF · TIFF</li>", "<li>Requiere Chrome / Edge de escritorio</li><li>Las imágenes se procesan localmente y nunca se suben; la caché queda en tu navegador y puede borrarse cuando quieras</li><li>Admite JPG · PNG · WebP · BMP · GIF · TIFF</li>"],
     "短边 {n} px": ["Short edge {n} px", "Lado corto {n} px"],
     "长边 {n} px": ["Long edge {n} px", "Lado largo {n} px"],
     "限定框 {n} px": ["Fit box {n} px", "Recuadro {n} px"],
@@ -567,13 +575,27 @@
     " · EXIF 方向 {n}": [" · EXIF orientation {n}", " · Orientación EXIF {n}"],
     "原尺寸": ["Original size", "Tamaño original"],
     "0 张": ["0 images", "0 imágenes"],
+    "、": [", ", ", "],
     "正在缩放并写入…": ["Resizing and writing…", "Redimensionando y escribiendo…"],
     " · 信息 {n} 条": [" · {n} info entries", " · {n} entradas"],
+    " · EXIF {n} 条": [" · {n} EXIF entries", " · {n} entradas EXIF"],
     "缩略图缓存：{bytes}{count}{meta}": ["Thumbnail cache: {bytes}{count}{meta}", "Caché de miniaturas: {bytes}{count}{meta}"],
     "缩略图缓存：{bytes}{count}{meta}{tiles}": ["Thumbnail cache: {bytes}{count}{meta}{tiles}", "Caché de miniaturas: {bytes}{count}{meta}{tiles}"],
+    "缩略图缓存：{bytes}{count}{meta}{exif}{tiles}": ["Thumbnail cache: {bytes}{count}{meta}{exif}{tiles}", "Caché de miniaturas: {bytes}{count}{meta}{exif}{tiles}"],
+    "清除缓存失败，请检查浏览器存储状态后重试": ["Failed to clear cache; check browser storage and try again", "No se pudo borrar la caché; revisa el almacenamiento del navegador e inténtalo de nuevo"],
+    "有 {n} 个子文件夹无法读取，已跳过": ["{n} subfolders could not be read and were skipped", "{n} subcarpetas no se pudieron leer y se omitieron"],
+    "设置保存失败：浏览器存储不可用或已满": ["Failed to save settings: browser storage is unavailable or full", "No se pudieron guardar los ajustes: el almacenamiento del navegador no está disponible o está lleno"],
+    "保存配方失败：浏览器存储不可用或已满": ["Failed to save recipe: browser storage is unavailable or full", "No se pudo guardar la receta: el almacenamiento del navegador no está disponible o está lleno"],
+    "删除配方失败：浏览器存储不可用或已满": ["Failed to delete recipe: browser storage is unavailable or full", "No se pudo eliminar la receta: el almacenamiento del navegador no está disponible o está lleno"],
+    "瓦片会话初始化失败": ["Tile session initialization failed", "Falló la inicialización de la sesión de teselas"],
+    "瓦片会话尚未打开": ["Tile session is not open yet", "La sesión de teselas aún no está abierta"],
+    "处理核心不支持分带瓦片": ["The processing core does not support banded tiles", "El núcleo de procesamiento no admite teselas por bandas"],
+    "扫描已取消": ["Scan cancelled", "Escaneo cancelado"],
+    "扫描失败：{err}": ["Scan failed: {err}", "Falló el escaneo: {err}"],
     " · 高清瓦片 {n} 张 / {bytes}": [" · {n} HD tiles / {bytes}", " · {n} teselas HD / {bytes}"],
     "本地缓存已清除（缩略图、图片信息、EXIF、高清瓦片；当前画面保留）": ["Local cache cleared (thumbnails, image info, EXIF, HD tiles); current view kept", "Caché local borrada (miniaturas, información, EXIF, teselas HD); vista actual conservada"],
     "无法生成瓦片": ["Cannot generate tiles", "No se pueden generar teselas"],
+    "图片过大，无法生成高清瓦片": ["Image is too large to build HD tiles", "La imagen es demasiado grande para generar teselas HD"],
     "此格式暂不支持高分辨率瓦片缓存": ["High-resolution tiles are not supported for this format", "Las teselas de alta resolución no son compatibles con este formato"],
     "TIFF 全分辨率瓦片超过 400 MP 上限": ["TIFF full-resolution tiles exceed the 400 MP limit", "Las teselas TIFF a resolución completa superan el límite de 400 MP"],
     "操作已中断": ["Operation interrupted", "Operación interrumpida"],
@@ -603,6 +625,7 @@
     "这是压缩包，不是图片": ["This is an archive, not an image", "Este es un archivo comprimido, no una imagen"],
     "暂不支持 SVG 矢量图，请先转换为 JPG / PNG / TIFF": ["SVG vector files are not supported; convert to JPG / PNG / TIFF first", "Los archivos SVG no son compatibles; conviértelos primero a JPG / PNG / TIFF"],
     "这是文本文件，不是图片": ["This is a text file, not an image", "Este es un archivo de texto, no una imagen"],
+    "暂不支持此文件格式，请先转换为 JPG / PNG / TIFF": ["This file format is not supported; convert it to JPG / PNG / TIFF first", "Este formato de archivo no es compatible; conviértelo primero a JPG / PNG / TIFF"],
     "图片像素过大（约 {mp} MP），浏览器版单张上限约 100 MP": ["Image is too large (~{mp} MP); browser limit is about 100 MP", "Imagen demasiado grande (~{mp} MP); el límite del navegador es de unos 100 MP"],
     "输出尺寸 {w}×{h}（约 {mp} MP）超过浏览器版 100 MP 上限，请设置更小的目标尺寸": ["Output size {w}×{h} (~{mp} MP) exceeds the browser 100 MP limit; choose a smaller target size", "El tamaño de salida {w}×{h} (~{mp} MP) supera el límite de 100 MP del navegador; elige un tamaño menor"],
     "此 TIFF 变体（{reason}）不支持流式处理，且图片约 {mp} MP 过大": ["This TIFF variant ({reason}) cannot be streamed and the image (~{mp} MP) is too large", "Esta variante de TIFF ({reason}) no se puede procesar en streaming y la imagen (~{mp} MP) es demasiado grande"],
@@ -621,7 +644,7 @@
   };
 
   const LANG_KEY = "imgresizer-lang";
-  const SUPPORTED = { zh: "zh-CN", en: "en", es: "es" };
+  const SUPPORTED = { zh: "zh-CN", "zh-cn": "zh-CN", "zh-CN": "zh-CN", en: "en", es: "es", auto: "" };
 
   function detect() {
     let requested = "";
@@ -640,9 +663,10 @@
     const entry = D[text];
     let out = lang === "zh-CN" || !entry ? text : entry[lang === "es" ? 1 : 0];
     if (vars) {
-      for (const [k, v] of Object.entries(vars)) {
-        out = out.split("{" + k + "}").join(String(v));
-      }
+      // Single pass: values containing "{size}" must not be substituted again
+      // by a later variable (e.g. a user filename "pic_{size}.jpg").
+      out = out.replace(/\{([^{}]+)\}/g, (match, key) =>
+        Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match);
     }
     return out;
   }
@@ -668,6 +692,35 @@
     set("name", "twitter:title", seo.title);
     set("name", "twitter:description", seo.description);
     set("name", "twitter:image:alt", seo.ogImageAlt);
+    // Static localized pages: keep canonical / og:url / hreflang and JSON-LD
+    // in sync when a visitor switches language manually.
+    const forced = window.__IMGRESIZER_LANG__;
+    if (forced) {
+      try {
+        const canon = head.querySelector('link[rel="canonical"]');
+        if (canon) {
+          const u = new URL(canon.href);
+          u.pathname = u.pathname.replace(/\/(en|es)\/$/, "/");
+          if (lang === "en") u.pathname = u.pathname.replace(/\/$/, "/en/");
+          else if (lang === "es") u.pathname = u.pathname.replace(/\/$/, "/es/");
+          canon.href = u.href;
+          set("property", "og:url", u.href);
+          for (const link of head.querySelectorAll('link[rel="alternate"][hreflang]')) {
+            const hl = link.getAttribute("hreflang");
+            if (hl === "x-default") link.href = new URL("/", u.origin).href;
+            else if (hl === "zh-CN") link.href = new URL("/", u.origin).href;
+            else if (hl === "en" || hl === "es") link.href = new URL("/" + hl + "/", u.origin).href;
+          }
+        }
+        const ld = head.querySelector('script[type="application/ld+json"]');
+        if (ld) {
+          const data = JSON.parse(ld.textContent);
+          data.inLanguage = lang;
+          if (canon) data.url = canon.href;
+          ld.textContent = JSON.stringify(data);
+        }
+      } catch (_) { /* best effort */ }
+    }
   }
 
   function apply(root) {
@@ -707,14 +760,20 @@
   window.I18N = {
     lang, t, apply, detect, supported: SUPPORTED,
     setLanguage(next) {
+      const value = String(next || "auto").toLowerCase();
       try {
-        if (!next || next === "auto") localStorage.removeItem(LANG_KEY);
-        else localStorage.setItem(LANG_KEY, next);
+        if (value === "auto") localStorage.removeItem(LANG_KEY);
+        else localStorage.setItem(LANG_KEY, SUPPORTED[value] || value);
       } catch (_) { /* ignore */ }
       const forced = window.__IMGRESIZER_LANG__;
       if (forced) {
-        const current = forced === SUPPORTED.zh ? "" : forced;
-        const target = !next || next === "auto" ? "" : (SUPPORTED[next] || "");
+        // Static /en/ /es/ builds are forced-language pages. AUTO must follow
+        // navigator.language again (zh -> root, es -> /es/, otherwise /en/).
+        const current = String(forced).toLowerCase() === "zh-cn" ? "" : String(forced).toLowerCase();
+        const nav = String(navigator.language || navigator.userLanguage || "en").toLowerCase();
+        const autoTarget = nav.startsWith("es") ? "es" : nav.startsWith("zh") ? "" : "en";
+        const resolved = value === "auto" ? "" : (SUPPORTED[value] || value);
+        const target = value === "auto" ? autoTarget : (resolved === "zh-CN" ? "" : resolved);
         if (target === current) return;
         const fileProto = location.protocol === "file:";
         const leaf = fileProto ? "/index.html" : "/";
@@ -722,13 +781,23 @@
         else location.href = target ? "../" + target + leaf : ".." + leaf;
         return;
       }
-      location.reload();
+      // Standalone single file: a stale ?lang= would override localStorage on
+      // the next load, so strip it when the user makes an explicit choice.
+      const url = new URL(location.href);
+      url.searchParams.delete("lang");
+      location.href = url.toString();
     },
     markActive() {
       const seg = document.getElementById("langSeg");
       if (!seg) return;
+      let explicit = "";
+      try { explicit = localStorage.getItem(LANG_KEY) || ""; } catch (_) { /* ignore */ }
+      try { explicit = new URLSearchParams(location.search).get("lang") || explicit; } catch (_) { /* ignore */ }
+      if (window.__IMGRESIZER_LANG__) explicit = window.__IMGRESIZER_LANG__;
+      const raw = String(explicit || "").toLowerCase();
+      const active = !raw || raw === "auto" ? "auto" : (SUPPORTED[raw] || raw);
       for (const b of seg.querySelectorAll("button[data-lang]")) {
-        const on = b.dataset.lang === lang;
+        const on = b.dataset.lang === active;
         b.classList.toggle("active", on);
         b.setAttribute("aria-pressed", on ? "true" : "false");
       }

@@ -5,9 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { launch } from "./cdp.mjs";
+import { launch, assertBuildFresh } from "./cdp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+assertBuildFresh(root);
 const fixtures = path.join(root, "tests/fixtures");
 const url = pathToFileURL(path.join(root, "dist/ImgResizer.html")).href + "?lang=zh-CN";
 const b64 = (name) => fs.readFileSync(path.join(fixtures, name)).toString("base64");
@@ -61,6 +62,15 @@ try {
   const canvas = await ev(`({w: lbCanvas.width, h: lbCanvas.height, cache: window.__imgresizer.lightboxView.gpuCache})`);
   assert.ok(canvas.w > 0 && canvas.h > 0, "GPU canvas has real dimensions");
   console.log("GPU lightbox opened", JSON.stringify(canvas));
+
+  // Regression #124: close and reopen the SAME item must not stay black.
+  await ev(`window.__imgresizer.closeLightbox()`);
+  await waitFor(`document.getElementById('lightbox').hidden`, 3000, "lightbox closed");
+  await ev(`(() => { const it = window.__imgresizer.state.items.find(i => i.name === 'landscape_1920x1080.jpg'); window.__imgresizer.openLightbox(it.id); })()`);
+  await waitFor(`window.__imgresizer.lightboxView.hasTexture`, 8000, "reopen texture");
+  const reopened = await ev(`window.__imgresizer.lightboxView`);
+  assert.ok(reopened.alpha > 0.95, "reopened same image must be visible, not alpha=0");
+  console.log("GPU reopen same item ok, alpha", reopened.alpha);
 
   // First open must be genuinely fitted and visible (alpha used to stay 0).
   const firstView = await ev(`window.__imgresizer.lightboxView`);

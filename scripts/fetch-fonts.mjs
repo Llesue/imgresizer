@@ -67,5 +67,30 @@ async function toFace(b, famOverride) {
 for (const b of latinBlocks) outCss.push(await toFace(b, alias[b.fam] || b.fam));
 for (const b of cjkBlocks) outCss.push(await toFace(b, "NotoSerifSCSub"));
 
-fs.writeFileSync(path.join(root, "web/fonts.css"), outCss.join("\n\n") + "\n", "utf8");
+// Some weights reuse the very same woff2 payload (variable fonts). Emit one
+// @font-face with a weight range instead of repeating the base64 blob.
+function dedupeFaces(blocks) {
+  const merged = [];
+  const index = new Map();
+  for (const b of blocks) {
+    const fam = (b.match(/font-family: "([^"]+)"/) || [])[1];
+    const src = (b.match(/src: url\("([^"]+)"\)/) || [])[1];
+    const weight = Number((b.match(/font-weight: (\d+)/) || [])[1] || 400);
+    const key = fam + "|" + src;
+    if (index.has(key)) {
+      const m = merged[index.get(key)];
+      m.min = Math.min(m.min, weight);
+      m.max = Math.max(m.max, weight);
+      continue;
+    }
+    index.set(key, merged.length);
+    merged.push({ block: b, min: weight, max: weight });
+  }
+  return merged.map(({ block, min, max }) => {
+    const weight = min === max ? String(min) : `${min} ${max}`;
+    return block.replace(/font-weight: \d+/, `font-weight: ${weight}`);
+  });
+}
+
+fs.writeFileSync(path.join(root, "web/fonts.css"), dedupeFaces(outCss).join("\n\n") + "\n", "utf8");
 console.log("web/fonts.css written:", fs.statSync(path.join(root, "web/fonts.css")).size, "bytes");

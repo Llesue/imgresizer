@@ -161,7 +161,8 @@ export function buildTiff(opts) {
   }
   const bytesPerSample = Math.ceil(bps[0] / 8);
   const sampleBits = bps[0];
-  const pixelBytes = (samplesPerPixel * sampleBits) / 8;
+  if (planar !== 1) throw new Error("buildTiff: planar=2 fixtures are not implemented");
+  const pixelBytes = Math.ceil((samplesPerPixel * sampleBits) / 8);
   const packedRowBytes = Math.ceil((width * samplesPerPixel * sampleBits) / 8);
   const tags = {
     256: [TYPE_LONG, [width]],
@@ -185,6 +186,9 @@ export function buildTiff(opts) {
 
   const chunks = [];
   if (tileWidth && tileLength) {
+    if ((samplesPerPixel * sampleBits) % 8 !== 0) {
+      throw new Error("buildTiff: sub-byte tiled fixtures are not implemented");
+    }
     for (let ty = 0; ty < Math.ceil(height / tileLength); ty++) {
       for (let tx = 0; tx < Math.ceil(width / tileWidth); tx++) {
         let tile = Buffer.alloc(tileWidth * tileLength * pixelBytes);

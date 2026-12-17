@@ -45,14 +45,18 @@ fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String
     let req_w = req_w.clamp(1, full_w as u32) as u16;
     let req_h = req_h.clamp(1, full_h as u32) as u16;
     let (out_w, out_h) = decoder.scale(req_w, req_h).map_err(|e| e.to_string())?;
+    let mut pixels = decoder.decode().map_err(|e| e.to_string())?;
+    // Read ICC AFTER decode: APP2 markers after SOF are only parsed while
+    // decoding entropy-coded data, so calling icc_profile() right after
+    // read_info() silently dropped valid profiles.
+    let icc = decoder.icc_profile();
     let pixel_format = decoder
         .info()
         .map(|i| i.pixel_format)
         .unwrap_or(info.pixel_format);
-    let icc = decoder.icc_profile();
-    let mut pixels = decoder.decode().map_err(|e| e.to_string())?;
     let w = out_w as usize;
     let h = out_h as usize;
+    let pixels_len = w.checked_mul(h).ok_or_else(|| "JPEG 像素数溢出".to_string())?;
     let img = match pixel_format {
         PixelFormat::RGB24 => {
             rgb_to_srgb(&mut pixels, w, h, icc.as_deref());
@@ -61,10 +65,13 @@ fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String
             DynamicImage::ImageRgb8(buf)
         }
         PixelFormat::L8 => {
-            if pixels.len() < w * h {
+            if pixels.len() < pixels_len {
                 return Err("JPEG 灰度数据长度不匹配".into());
             }
-            let mut rgb = vec![0u8; w * h * 3];
+            let rgb_len = pixels_len.checked_mul(3).ok_or_else(|| "JPEG 灰度缓冲过大".to_string())?;
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(rgb_len).map_err(|_| "JPEG 灰度缓冲内存不足".to_string())?;
+            rgb.resize(rgb_len, 0);
             for (dst, &g) in rgb.chunks_exact_mut(3).zip(pixels.iter()) {
                 dst[0] = g;
                 dst[1] = g;
@@ -75,7 +82,8 @@ fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String
             DynamicImage::ImageRgb8(buf)
         }
         PixelFormat::CMYK32 => {
-            if pixels.len() < w * h * 4 {
+            let cmyk_len = pixels_len.checked_mul(4).ok_or_else(|| "JPEG CMYK 缓冲过大".to_string())?;
+            if pixels.len() < cmyk_len {
                 return Err("JPEG CMYK 数据长度不匹配".into());
             }
             let rgb = cmyk_to_rgb(&pixels, w, h, icc.as_deref());
@@ -105,8 +113,9 @@ fn rgb_to_srgb(pixels: &mut [u8], w: usize, h: usize, icc: Option<&[u8]>) {
     ) else {
         return;
     };
-    let row_len = w * 3;
-    if row_len == 0 || pixels.len() < row_len * h {
+    let Some(row_len) = w.checked_mul(3) else { return; };
+    let Some(total) = row_len.checked_mul(h) else { return; };
+    if row_len == 0 || pixels.len() < total {
         return;
     }
     let mut tmp = vec![0u8; row_len];
@@ -132,28 +141,48 @@ fn cmyk_to_rgb(cmyk: &[u8], w: usize, h: usize, icc: Option<&[u8]>) -> Vec<u8> {
                     Layout::Rgb,
                     TransformOptions::default(),
                 ) {
-                    let mut out = vec![0u8; w * h * 3];
-                    let mut tmp = Vec::new();
+                    let Some(out_len) = w.checked_mul(h).and_then(|n| n.checked_mul(3)) else {
+                        return Vec::new();
+                    };
+                    let Some(row_out) = w.checked_mul(3) else { return Vec::new(); };
+                    let mut out = Vec::new();
+                    if out.try_reserve_exact(out_len).is_err() {
+                        return Vec::new();
+                    }
+                    out.resize(out_len, 0);
+                    let mut tmp = vec![0u8; row_out];
+                    let mut failed = false;
                     for y in 0..h {
                         let row = &cmyk[y * w * 4..(y + 1) * w * 4];
-                        tmp.clear();
-                        tmp.resize(w * 3, 0);
-                        if transform.transform(row, &mut tmp).is_ok() {
-                            out[y * w * 3..(y + 1) * w * 3].copy_from_slice(&tmp);
-                        } else {
-                            naive_cmyk_row(row, &mut out[y * w * 3..(y + 1) * w * 3]);
+                        if transform.transform(row, &mut tmp).is_err() {
+                            failed = true;
+                            break;
                         }
+                        out[y * row_out..(y + 1) * row_out].copy_from_slice(&tmp);
                     }
-                    return out;
+                    if !failed {
+                        return out;
+                    }
+                    // Any row failure aborts the whole profile conversion and
+                    // recomputes every row naively, so one image never mixes
+                    // ICC-converted and naive rows.
                 }
             }
         }
     }
-    let mut out = vec![0u8; w * h * 3];
+    let Some(out_len) = w.checked_mul(h).and_then(|n| n.checked_mul(3)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return Vec::new();
+    }
+    out.resize(out_len, 0);
+    let row_out = w * 3;
     for y in 0..h {
         naive_cmyk_row(
             &cmyk[y * w * 4..(y + 1) * w * 4],
-            &mut out[y * w * 3..(y + 1) * w * 3],
+            &mut out[y * row_out..(y + 1) * row_out],
         );
     }
     out
@@ -212,16 +241,43 @@ pub fn process_jpeg(
     };
     let decoded = match decode_raw(input, req_raw_w, req_raw_h) {
         Ok(d) => d,
-        Err(_) => {
+        Err(e) => {
             if raw_w as u64 * raw_h as u64 <= MAX_PIXELS {
                 return Ok(JpegOutcome::Fallback);
             }
-            return Err(CoreError::new("decode_failed", "JPEG 解码失败"));
+            return Err(CoreError::new(
+                "decode_failed",
+                format!("JPEG 解码失败（{e}）"),
+            )
+            .with_args(json!({ "detail": e })));
         }
     };
     let mut img = apply_orientation(decoded.img, orientation);
+    let dec_pixels = img.width() as u64 * img.height() as u64;
+    if dec_pixels > MAX_PIXELS {
+        // DCT scale granularity can decode up to ~4x the target pixels; refuse
+        // instead of risking a wasm32 OOM in resize/encode.
+        return Err(CoreError::new(
+            "decode_too_large",
+            format!("JPEG 解码缓冲约 {} MP，超过安全上限，请减小目标尺寸", (dec_pixels as f64 / 1_000_000.0).round() as u64),
+        ));
+    }
     if img.width() != out_w || img.height() != out_h {
-        img = resize_image(img, out_w, out_h)?;
+        // #98: an extreme aspect ratio can make the DCT scale undershoot one
+        // axis. For decodable images fall back to the generic path; otherwise
+        // clamp to the decoded size rather than upscaling.
+        if img.width() < out_w || img.height() < out_h {
+            if raw_w as u64 * raw_h as u64 <= MAX_PIXELS {
+                return Ok(JpegOutcome::Fallback);
+            }
+            let cw = img.width().min(out_w);
+            let ch = img.height().min(out_h);
+            if img.width() != cw || img.height() != ch {
+                img = resize_image(img, cw, ch)?;
+            }
+        } else {
+            img = resize_image(img, out_w, out_h)?;
+        }
     }
     let resized = (out_w, out_h) != (in_w, in_h);
     let (meta, payload) = finalize_image(
@@ -275,12 +331,20 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
             (scaled_dim(info.width, scale), scaled_dim(info.height, scale))
         };
         let mut chosen = 1usize;
+        let mut fits = false;
         for &scale in &[4usize, 2, 1] {
             let (sw, sh) = dims_at(scale);
             if sw as u64 * sh as u64 <= MAX_TILE_DECODE_PIXELS {
                 chosen = scale;
+                fits = true;
                 break;
             }
+        }
+        if !fits {
+            return Err(CoreError::new(
+                "tile_too_large",
+                "图片过大，无法在内存预算内生成高清瓦片",
+            ));
         }
         match chosen {
             4 => {
@@ -300,10 +364,24 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
             }
         }
     }
-    let decoded = decode_raw(input, req_raw_w, req_raw_h).map_err(|e| {
-        CoreError::new("decode_failed", format!("JPEG 解码失败：{e}"))
-    })?;
-    let img = apply_orientation(decoded.img, orientation);
+    let decoded_img = match decode_raw(input, req_raw_w, req_raw_h) {
+        Ok(d) => d.img,
+        Err(e) => {
+            // Arithmetic coding / 16-bit grayscale etc. can fail the DCT path
+            // but decode fine through the generic image crate when <=100MP.
+            if raw_pixels <= MAX_PIXELS {
+                let img = image::load_from_memory(input).map_err(|ge| {
+                    CoreError::new("decode_failed", format!("JPEG 解码失败：{ge}"))
+                        .with_args(json!({ "detail": ge.to_string() }))
+                })?;
+                let img = apply_orientation(img, orientation);
+                return Ok(DecodedForTiles { img, src_w, src_h });
+            }
+            return Err(CoreError::new("decode_failed", format!("JPEG 解码失败：{e}"))
+                .with_args(json!({ "detail": e })));
+        }
+    };
+    let img = apply_orientation(decoded_img, orientation);
     Ok(DecodedForTiles { img, src_w, src_h })
 }
 

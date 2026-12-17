@@ -21,6 +21,7 @@ use tiff::tags::Tag;
 use tiff::{ColorType, TiffResult};
 
 use crate::tile_bundle::TileBundle;
+use libjpeg_turbo_rs::{compress as turbo_compress, PixelFormat, Subsampling};
 use crate::{compute_dims, CoreError, ProcessOptions, MAX_OUTPUT_PIXELS, MAX_PIXELS};
 
 type TiffDecoder<'a> = Decoder<Cursor<&'a [u8]>>;
@@ -485,7 +486,12 @@ pub fn process_tiff_tiles(
     }
     pipeline.finish();
     let bundle = match pipeline.sink {
-        Sink::Tiles(s) => s.bundle,
+        Sink::Tiles(s) => {
+            if let Some(e) = s.error {
+                return Err(decode_err(e));
+            }
+            s.bundle
+        }
         Sink::Image(_) => return Err(decode_err("内部输出管线类型错误")),
     };
     if bundle.tiles.is_empty() {
@@ -506,6 +512,11 @@ pub fn process_tiff_tiles_range(
     let Some((row_a, row_b)) = tile_row_range else {
         return process_tiff_tiles(input, tile_size, quality);
     };
+    // Reject invalid ranges consistently for every TIFF layout before any
+    // full-bundle fallback path can hide the error.
+    if row_a >= row_b {
+        return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
+    }
     let mut decoder = new_decoder(input).map_err(decode_err_detail)?;
     let (raw_w, raw_h) = decoder.dimensions().map_err(decode_err_detail)?;
     if raw_w == 0 || raw_h == 0 {
@@ -517,7 +528,9 @@ pub fn process_tiff_tiles_range(
         .filter(|v| (1..=8).contains(v))
         .unwrap_or(1) as u32;
     if orientation != 1 || decoder.get_chunk_type() != ChunkType::Strip {
-        return process_tiff_tiles(input, tile_size, quality);
+        let mut full = process_tiff_tiles(input, tile_size, quality)?;
+        full.range_full_bundle = true;
+        return Ok(full);
     }
     let (in_w, in_h, raw_desc, x_rev, transposed) =
         orientation_layout(orientation, raw_w, raw_h);
@@ -588,7 +601,12 @@ pub fn process_tiff_tiles_range(
     }
     pipeline.finish();
     let bundle = match pipeline.sink {
-        Sink::Tiles(s) => s.bundle,
+        Sink::Tiles(s) => {
+            if let Some(e) = s.error {
+                return Err(decode_err(e));
+            }
+            s.bundle
+        }
         Sink::Image(_) => return Err(decode_err("内部输出管线类型错误")),
     };
     if bundle.tiles.is_empty() {
@@ -605,11 +623,13 @@ fn process_strips_band(
     band_y1: usize,
 ) -> Result<(), CoreError> {
     let raw_w = spec.raw_w;
+    let row_len = raw_w.checked_mul(4).filter(|n| *n <= 256 * 1024 * 1024)
+        .ok_or_else(|| decode_err("TIFF 行缓冲区过大"))?;
     let mut raw_rgba = Vec::new();
     raw_rgba
-        .try_reserve_exact(raw_w * 4)
+        .try_reserve_exact(row_len)
         .map_err(|_| decode_err("TIFF 行缓冲区内存不足"))?;
-    raw_rgba.resize(raw_w * 4, 0.0f32);
+    raw_rgba.resize(row_len, 0.0f32);
     let scratch_width = raw_w;
     let need_cmyk_icc =
         spec.cmyk_icc.is_some() && matches!(spec.mode, ColorMode::Cmyk | ColorMode::CmykA);
@@ -699,14 +719,29 @@ fn encode_output(
 ) -> Result<(&'static str, Vec<u8>), CoreError> {
     match out_fmt {
         "jpeg" => {
-            let mut out = Vec::new();
-            let mut encoder = JpegEncoder::new_with_quality(&mut out, opts.quality);
-            encoder
-                .encode(&data, out_w, out_h, ExtendedColorType::Rgb8)
-                .map_err(|e| {
-                    CoreError::new("encode_failed", format!("JPEG 编码失败：{e}"))
-                        .with_args(json!({ "detail": e.to_string() }))
-                })?;
+            // Use the same libjpeg-turbo encoder as the normal path so quality
+            // and chroma subsampling behave identically for TIFF inputs.
+            let out = match turbo_compress(
+                &data,
+                out_w as usize,
+                out_h as usize,
+                PixelFormat::Rgb,
+                opts.quality,
+                Subsampling::S420,
+            ) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let mut fallback = Vec::new();
+                    let mut encoder = JpegEncoder::new_with_quality(&mut fallback, opts.quality);
+                    encoder
+                        .encode(&data, out_w, out_h, ExtendedColorType::Rgb8)
+                        .map_err(|e| {
+                            CoreError::new("encode_failed", format!("JPEG 编码失败：{e}"))
+                                .with_args(json!({ "detail": e.to_string() }))
+                        })?;
+                    fallback
+                }
+            };
             Ok(("encoded", out))
         }
         "png" => {
@@ -1205,13 +1240,13 @@ impl SampleVal for u8 {
 impl SampleVal for u16 {
     #[inline(always)]
     fn norm(self) -> f32 {
-        // Use the high byte for consistent 8-bit precision.
-        ((self >> 8) as f32) * (1.0 / 255.0)
+        (self as f32) * (1.0 / 65535.0)
     }
 
     #[inline(always)]
     fn to_u8(self) -> u8 {
-        (self >> 8) as u8
+        // Round to nearest 8-bit value instead of dropping the low byte.
+        ((self as u32 * 255 + 32767) / 65535) as u8
     }
 }
 
@@ -1542,6 +1577,7 @@ struct TileBandSink {
     band: Vec<u8>,
     band_start: usize,
     bundle: TileBundle,
+    error: Option<String>,
 }
 
 fn sink_pixel(pm: &[f32], alpha: bool) -> ([u8; 4], usize) {
@@ -1581,10 +1617,14 @@ impl TileBandSink {
         } else {
             width.saturating_mul(tile.min(height))
         };
+        let band_len = band_pixels
+            .checked_mul(channels)
+            .filter(|n| *n <= 128 * 1024 * 1024)
+            .ok_or_else(|| decode_err("瓦片缓存缓冲过大"))?;
         let mut band = Vec::new();
-        band.try_reserve_exact(band_pixels.saturating_mul(channels))
+        band.try_reserve_exact(band_len)
             .map_err(|_| decode_err("瓦片缓存缓冲内存不足"))?;
-        band.resize(band_pixels.saturating_mul(channels), 0);
+        band.resize(band_len, 0);
         let bundle = TileBundle::new(
             width as u32,
             height as u32,
@@ -1603,6 +1643,7 @@ impl TileBandSink {
             band,
             band_start: 0,
             bundle,
+            error: None,
         })
     }
 
@@ -1664,9 +1705,10 @@ impl TileBandSink {
                         self.quality,
                     )
                 };
-                if res.is_err() {
-                    // Callers surface failure through missing tiles; keep going
-                    // so one bad tile does not panic the worker.
+                if let Err(e) = res {
+                    if self.error.is_none() {
+                        self.error = Some(e);
+                    }
                 }
             }
             self.band_start = y + 1;
@@ -1730,9 +1772,10 @@ impl TileBandSink {
                         self.quality,
                     )
                 };
-                if res.is_err() {
-                    // See write_row: encoded tile errors are reported by the
-                    // outer process only when no tiles are produced.
+                if let Err(e) = res {
+                    if self.error.is_none() {
+                        self.error = Some(e);
+                    }
                 }
             }
             self.band_start = x + 1;
@@ -1774,10 +1817,16 @@ impl Pipeline {
         // Transposed: raw row => display column (raw_w = in_h pixels); col
         // stream is over raw_h = in_w columns with k = out_h * 4.
         let (row_in, row_out, col_in, col_out, gather_len) = if transposed {
-            (in_h, out_h, in_w, out_w, out_h * 4)
+            (in_h, out_h, in_w, out_w, out_h.checked_mul(4).ok_or_else(|| decode_err("缩放缓冲区溢出"))?)
         } else {
-            (in_w, out_w, in_h, out_h, out_w * 4)
+            (in_w, out_w, in_h, out_h, out_w.checked_mul(4).ok_or_else(|| decode_err("缩放缓冲区溢出"))?)
         };
+        if out_w as u64 * out_h as u64 > 400_000_000 {
+            return Err(decode_err("输出像素超过 400 MP 上限"));
+        }
+        let mut gather = Vec::new();
+        gather.try_reserve_exact(gather_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+        gather.resize(gather_len, 0.0f32);
         let row_res = AxisResampler::new(row_in, row_out, 4);
         let col_res = AxisResampler::new(col_in, col_out, gather_len);
         Ok(Pipeline {
@@ -1788,7 +1837,7 @@ impl Pipeline {
             raw_desc,
             row_res,
             col_res,
-            gather: vec![0.0f32; gather_len],
+            gather,
             sink,
             rows_processed: 0,
         })
@@ -1881,11 +1930,13 @@ fn process_chunks(
 ) -> Result<(), CoreError> {
     let raw_w = spec.raw_w;
     let raw_h = spec.raw_h;
+    let row_len = raw_w.checked_mul(4).filter(|n| *n <= 256 * 1024 * 1024)
+        .ok_or_else(|| decode_err("TIFF 行缓冲区过大"))?;
     let mut raw_rgba = Vec::new();
     raw_rgba
-        .try_reserve_exact(raw_w * 4)
+        .try_reserve_exact(row_len)
         .map_err(|_| decode_err("TIFF 行缓冲区内存不足"))?;
-    raw_rgba.resize(raw_w * 4, 0.0f32);
+    raw_rgba.resize(row_len, 0.0f32);
 
     let chunk_type = decoder.get_chunk_type();
     let scratch_width = match chunk_type {

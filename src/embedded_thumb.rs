@@ -378,10 +378,16 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn extract_jpeg_from_resource(block: &[u8]) -> Option<Vec<u8>> {
     // Photoshop thumbnail resource: 24/28-byte header followed by JFIF data.
     // Scan a small prefix for a JPEG SOI instead of trusting one header size.
-    let scan = block.len().min(64);
-    for i in 0..scan.saturating_sub(2) {
+    let scan = block.len().min(4096);
+    for i in 0..scan.saturating_sub(3) {
         if block[i] == 0xFF && block[i + 1] == 0xD8 && block[i + 2] == 0xFF {
-            let candidate = block[i..].to_vec();
+            // Stop at the first EOI instead of copying arbitrary trailing
+            // Photoshop resource bytes into the thumbnail blob.
+            let tail = &block[i..];
+            let eoi = tail.windows(2).rposition(|w| w == [0xFF, 0xD9]).map(|p| p + 2);
+            let end = eoi.unwrap_or(tail.len()).min(MAX_THUMB_BYTES);
+            if end < 4 { continue; }
+            let candidate = tail[..end].to_vec();
             if jpeg_dimensions(&candidate).is_some() {
                 return Some(candidate);
             }

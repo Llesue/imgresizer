@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { launch } from "./cdp.mjs";
+import { launch, assertBuildFresh } from "./cdp.mjs";
 import { buildLongHeaderJpeg, buildTiff, buildSolidPng, buildLargeGrayTiff } from "../tests/synthetic-fixtures.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,6 +14,7 @@ const outDir = path.join(root, "tests/out/e2e");
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 
+if (!process.env.APP_URL) assertBuildFresh(root);
 const URL_APP = process.env.APP_URL || (pathToFileURL(path.join(root, "dist/ImgResizer.html")).href + "?lang=zh-CN");
 const f = (name) => fs.readFileSync(path.join(fixtures, name));
 const b64 = (name) => f(name).toString("base64");
@@ -1171,8 +1172,9 @@ try {
     await setInput("#edgeValue", "400");
     await clickButton("#pickBtn");
     await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'big' && a.state.items.length === 24 && a.state.items.every(i => i.status !== 'inspecting'); })()`, 25000, "s9 scan");
-    // Slow each process call a little so the cancel click lands mid-batch deterministically.
-    await ev(`(() => { const wc = window.__imgresizer.workerClient; const orig = wc.request.bind(wc); wc.request = (type, payload, transfer) => type === "process" ? orig(type, payload, transfer).then((r) => new Promise((res) => setTimeout(() => res(r), 30))) : orig(type, payload, transfer); return true; })()`);
+    // Slow each process call so the cancel click lands mid-batch deterministically
+    // even on fast machines / slow CDP round-trips.
+    await ev(`(() => { const wc = window.__imgresizer.workerClient; const orig = wc.request.bind(wc); wc.request = (type, payload, transfer) => type === "process" ? orig(type, payload, transfer).then((r) => new Promise((res) => setTimeout(() => res(r), 150))) : orig(type, payload, transfer); return true; })()`);
     await clickButton("#startBtn");
     await waitFor(`(() => { const s = window.__imgresizer.state; return s.status === 'processing' && s.items.some(i => i.status === 'done'); })()`, 15000, "s9 first done");
     await clickButton("#cancelBtn");
@@ -1240,11 +1242,12 @@ try {
     assert.match(s10.by["fake_heic.jpg"].error, /HEIC/);
     assert.match(s10.by["fake_svg.jpg"].error, /SVG/);
     assert.match(s10.by["fake_text.jpg"].error, /文本文件/);
+    const metaPrefix = (await ev(`window.__imgresizer.cacheVersions.meta`)) + "|dir:";
     const cachedHeaders = await ev(`(async () => {
       const db = await new Promise((res, rej) => { const r = indexedDB.open("imgresizer-web"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
       const rows = await new Promise((res) => { const tx = db.transaction("meta", "readonly"); const req = tx.objectStore("meta").getAll(); req.onsuccess = () => res(req.result || []); req.onerror = () => res([]); });
       db.close();
-      return rows.filter(e => e && typeof e.key === "string" && e.key.startsWith("i2|dir:headers|")).map(e => ({ key: e.key, meta: e.meta }));
+      return rows.filter(e => e && typeof e.key === "string" && e.key.startsWith(${JSON.stringify(metaPrefix)})).map(e => ({ key: e.key, meta: e.meta }));
     })()`);
     for (const name of ["fake_psd.jpg", "fake_heic.jpg", "fake_svg.jpg", "fake_text.jpg"]) {
       const entry = cachedHeaders.find((e) => e.key.includes("|" + name + "|"));
@@ -1427,7 +1430,8 @@ try {
       const v = window.__imgresizer.lightboxView;
       const cs = window.__imgresizer.cacheStats;
       const bench = window.__imgresizer.bench.map((e) => e.kind);
-      const c = document.getElementById('lbCanvas');
+      const c2 = document.getElementById('lb2dCanvas');
+      const c = (c2 && !c2.hidden && c2.classList.contains('is-visible')) ? c2 : document.getElementById('lbCanvas');
       const ctx = c.getContext('2d');
       await new Promise((r) => setTimeout(r, 320));
       const px = Array.from(ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data);
@@ -1483,7 +1487,7 @@ try {
     }
     await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return v.tileStrength === 0 && v.scale < 0.5; })()`, 6000, "s12 wheel zoom out hides tiles");
     await sleep(150);
-    const zoomOutPx = await ev(`(() => { const c = document.getElementById('lbCanvas'); const d = c.getContext('2d').getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data; return Array.from(d); })()`);
+    const zoomOutPx = await ev(`(() => { const c2 = document.getElementById('lb2dCanvas'); const c = (c2 && !c2.hidden && c2.classList.contains('is-visible')) ? c2 : document.getElementById('lbCanvas'); const d = c.getContext('2d').getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data; return Array.from(d); })()`);
     results.s12WheelOut = zoomOutPx;
     assert.ok(zoomOutPx[3] > 200, "base image stays visible after wheel zoom-out from 100%: " + zoomOutPx.join(","));
     assert.ok(zoomOutPx[2] > zoomOutPx[0] + 40, "base colour visible after wheel zoom-out: " + zoomOutPx.join(","));
@@ -1514,9 +1518,9 @@ try {
     await clickButton("#lbZoom100");
     await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 4 && v.tileMeta.rows === 3 && v.tileMeta.tiles === 12 && !v.tileBuilding && !v.tileFailed && v.tileMemory >= 4; })()`, 45000, "s12 png native tiles");
     const pngTile = await ev(`window.__imgresizer.lightboxView.tileMeta`);
-    assert.equal(pngTile.codec, "png", "PNG tiles keep alpha via PNG encoding");
-    assert.equal(pngTile.alpha, true);
-    assert.equal(pngTile.mime, "image/png");
+    assert.equal(pngTile.codec, "jpeg", "opaque PNG uses smaller JPEG tiles");
+    assert.equal(pngTile.alpha, false);
+    assert.equal(pngTile.mime, "image/jpeg");
     await clickButton("#lbClose");
     await waitFor(`document.getElementById('lightbox').hidden`, 3000, "s12 png close");
 
@@ -1594,7 +1598,12 @@ try {
     await ev(`window.__imgresizer.openLightbox(window.__imgresizer.state.items[0].id)`);
     await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return v.tileMode && v.canvasVisible && !v.placeholderBlur && document.getElementById('lbSpinner').hidden; })()`, 30000, "s13 base");
     await clickButton("#lbZoom100");
-    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 7 && v.tileMeta.rows === 19 && v.tileMemory >= 4 && !v.tileLoading && v.tileStrength > 0.99; })()`, 30000, "s13 band tiles visible");
+    try {
+      await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 7 && v.tileMeta.rows === 19 && v.tileMemory >= 4 && !v.tileLoading && v.tileStrength > 0.99; })()`, 30000, "s13 band tiles visible");
+    } catch (err) {
+      console.log("s13 debug", JSON.stringify(await ev(`window.__imgresizer.lightboxView`)), JSON.stringify(await ev(`window.__imgresizer.bench.filter(e=>/tile/.test(e.kind)).slice(-10)`)));
+      throw err;
+    }
     const s13 = await ev(`(async () => {
       const v = window.__imgresizer.lightboxView;
       const bands = window.__imgresizer.bench.filter((e) => e.kind === "tile-band");
@@ -1636,8 +1645,25 @@ try {
     await waitFor(`!window.__imgresizer.lightboxView.tileLoading`, 15000, "s13 pan band settled");
     const afterPan = await ev(`window.__imgresizer.bench.filter((e) => e.kind === "tile-band").length`);
     assert.ok(afterPan > s13.bands, "dragging requests additional tile bands on demand");
+    // A11y: focus stays trapped in the dialog, and browser shortcuts with
+    // Ctrl/Meta are not swallowed by the lightbox key handler.
+    const a11y = await ev(`(() => {
+      const box = document.getElementById("lightbox");
+      document.getElementById("lbClose").focus();
+      for (let i = 0; i < 40; i++) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+      const trapped = box.contains(document.activeElement);
+      const before = window.__imgresizer.lightboxView.mode;
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "0", ctrlKey: true, bubbles: true }));
+      return { trapped, modifierIgnored: window.__imgresizer.lightboxView.mode === before };
+    })()`);
+    assert.equal(a11y.trapped, true, "lightbox focus trap");
+    assert.equal(a11y.modifierIgnored, true, "Ctrl+0 is left to the browser");
     await clickButton("#lbClose");
     await waitFor(`document.getElementById('lightbox').hidden`, 3000, "s13 close");
+    // Regression: closing the dialog must release the inert focus trap.
+    assert.equal(await ev(`document.querySelector('.page').inert === false`), true, "background page interactive after lightbox close");
+    await clickButton("#resetBtn");
+    await sleep(60);
     await ev(`window.__imgresizer.clearThumbCache()`);
     console.log("Scenario 13 passed");
   }
@@ -1653,8 +1679,11 @@ try {
     console.log("Saved-settings check passed");
   }
 
+  const pageErrors = cdp.events.filter((e) => /EXCEPTION|LOG\[error\]|console\.error:/i.test(e));
+  assert.deepEqual(pageErrors, [], "no page exceptions or console errors");
+
   console.log("\nE2E: all scenarios passed");
-  console.log("console/log events:", cdp.events.filter((e) => /EXCEPTION|error/i.test(e)));
+  console.log("console/log events:", pageErrors);
   fs.writeFileSync(path.join(outDir, "results.json"), JSON.stringify(results, null, 2));
 } catch (err) {
   console.error("E2E FAILED:", err && err.stack || err);

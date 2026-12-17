@@ -11,6 +11,19 @@
 # Local audit notes
 /audit-*.md
 
+# Secrets and local credentials
+.env
+.env.*
+*.secret
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local notes / plans
+/notes/
+/local-*.md
+
 # OS / editor noise
 .DS_Store
 Thumbs.db

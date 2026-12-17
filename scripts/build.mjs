@@ -9,7 +9,7 @@ const dist = path.join(root, "dist");
 const wasmPath = path.join(root, "target/wasm32-unknown-unknown/release/imgresizer_core.wasm");
 
 // Canonical origin used in canonical / hreflang / Open Graph / sitemap URLs.
-const SITE_URL = (process.env.SITE_URL || "https://imgresizer.disboi.com").replace(/\/+$/, "");
+const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
 const SEO = JSON.parse(fs.readFileSync(path.join(web, "seo.json"), "utf8"));
 const LANG_PAGES = [
   { lang: "zh-CN", out: "index.html", pageUrl: `${SITE_URL}/`, forced: true },
@@ -24,11 +24,11 @@ function runCargo() {
   const env = { ...process.env };
   env.PATH = `${cargoBin}${path.delimiter}${env.PATH || ""}`;
   const r = spawnSync(cargoBin ? path.join(cargoBin, "cargo.exe") : "cargo", [
-    "build", "--release", "--target", "wasm32-unknown-unknown",
+    "build", "--release", "--locked", "--target", "wasm32-unknown-unknown",
   ], { cwd: root, env, stdio: "inherit" });
   if (r.error) {
     // Fallback: maybe cargo is on PATH without .exe
-    const r2 = spawnSync("cargo", ["build", "--release", "--target", "wasm32-unknown-unknown"], {
+    const r2 = spawnSync("cargo", ["build", "--release", "--locked", "--target", "wasm32-unknown-unknown"], {
       cwd: root, env, stdio: "inherit",
     });
     if (r2.status !== 0) process.exit(r2.status ?? 1);
@@ -38,6 +38,8 @@ function runCargo() {
 }
 
 if (!process.argv.includes("--skip-cargo")) runCargo();
+fs.rmSync(dist, { recursive: true, force: true });
+fs.mkdirSync(dist, { recursive: true });
 
 if (!fs.existsSync(wasmPath)) {
   console.error("WASM not found:", wasmPath);
@@ -105,7 +107,7 @@ function langUrl(lang) {
 
 function renderSeoHead(lang, pageUrl, forced) {
   const meta = SEO[lang];
-  const ogImage = `${SITE_URL}/og-cover.png`;
+  const ogImage = shot ? `${SITE_URL}/og-cover.png` : "";
   const ld = {
     "@context": "https://schema.org",
     "@type": "WebApplication",
@@ -135,14 +137,17 @@ function renderSeoHead(lang, pageUrl, forced) {
     `<meta property="og:url" content="${htmlEsc(pageUrl)}">`,
     `<meta property="og:locale" content="${meta.ogLocale}">`,
     ...Object.keys(SEO).filter((l) => l !== lang).map((l) => `<meta property="og:locale:alternate" content="${SEO[l].ogLocale}">`),
-    `<meta property="og:image" content="${htmlEsc(ogImage)}">`,
-    ...(shot ? [`<meta property="og:image:width" content="${shotW}">`, `<meta property="og:image:height" content="${shotH}">`] : []),
-    `<meta property="og:image:alt" content="${htmlEsc(meta.ogImageAlt)}">`,
-    `<meta name="twitter:card" content="summary_large_image">`,
+    ...(shot ? [
+      `<meta property="og:image" content="${htmlEsc(ogImage)}">`,
+      `<meta property="og:image:width" content="${shotW}">`,
+      `<meta property="og:image:height" content="${shotH}">`,
+      `<meta property="og:image:alt" content="${htmlEsc(meta.ogImageAlt)}">`,
+      `<meta name="twitter:card" content="summary_large_image">`,
+      `<meta name="twitter:image" content="${htmlEsc(ogImage)}">`,
+      `<meta name="twitter:image:alt" content="${htmlEsc(meta.ogImageAlt)}">`,
+    ] : [`<meta name="twitter:card" content="summary">`]),
     `<meta name="twitter:title" content="${htmlEsc(meta.title)}">`,
     `<meta name="twitter:description" content="${htmlEsc(meta.description)}">`,
-    `<meta name="twitter:image" content="${htmlEsc(ogImage)}">`,
-    `<meta name="twitter:image:alt" content="${htmlEsc(meta.ogImageAlt)}">`,
     `<script type="application/ld+json">${jsonForScript(ld)}</script>`,
     `<script>window.__IMGRESIZER_SEO__=${jsonForScript(runtimeSeo)};${forced ? `window.__IMGRESIZER_LANG__=${jsonForScript(lang)};` : ""}</script>`,
   ];
@@ -173,6 +178,16 @@ for (const page of LANG_PAGES) {
 }
 
 fs.copyFileSync(path.join(web, "favicon.svg"), path.join(dist, "favicon.svg"));
+fs.writeFileSync(path.join(dist, "_headers"), [
+  "/*",
+  "  X-Content-Type-Options: nosniff",
+  "  Referrer-Policy: strict-origin-when-cross-origin",
+  "  X-Frame-Options: DENY",
+  "  Permissions-Policy: geolocation=(), microphone=(), camera=()",
+  "/og-cover.png",
+  "  Cache-Control: public, max-age=86400",
+  "",
+].join("\n"));
 if (shot) {
   fs.writeFileSync(path.join(dist, "og-cover.png"), shot);
 } else {

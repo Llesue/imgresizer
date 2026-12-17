@@ -4,12 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { launch } from "./cdp.mjs";
+import { launch, assertBuildFresh } from "./cdp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+assertBuildFresh(root);
 const base = pathToFileURL(path.join(root, "dist/ImgResizer.html")).href;
 const SEO = JSON.parse(fs.readFileSync(path.join(root, "web/seo.json"), "utf8"));
-const SITE_URL = (process.env.SITE_URL || "https://imgresizer.disboi.com").replace(/\/+$/, "");
+const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
 
 const cases = [
   { lang: "zh-CN", htmlLang: "zh-CN", seoLang: "zh-CN", start: "开始处理" },
@@ -31,7 +32,7 @@ for (const c of cases) {
       h1: document.querySelector('.hero h1').textContent,
       footer: document.querySelector('.footer span:nth-child(2)').textContent,
       t: window.I18N.t('开始处理'),
-      chinese: (document.body.innerText.match(/[\u4e00-\u9fff]/g) || []).length,
+      chinese: (document.body.innerText.match(/[\u4e00-\u9fff、]/g) || []).length,
     })`);
     assert.equal(r.lang, c.htmlLang, c.lang + ": html lang");
     assert.equal(r.title, SEO[c.seoLang].title, c.lang + ": title");
@@ -39,6 +40,15 @@ for (const c of cases) {
     assert.equal(r.ogLocale, SEO[c.seoLang].ogLocale, c.lang + ": og:locale");
     assert.equal(r.start, c.start, c.lang + ": start button");
     assert.equal(r.t, c.start, c.lang + ": runtime t()");
+    assert.ok(r.brand && r.h1 && r.footer, c.lang + ": brand/h1/footer rendered");
+    assert.ok(!/tojust|rightthe|a ni más/i.test(r.h1), c.lang + ": hero title spacing");
+    if (c.htmlLang === "en") {
+      assert.equal(r.brand, "Local Image Press");
+      assert.ok(/No network requests/.test(r.footer), "en footer");
+    } else if (c.htmlLang === "es") {
+      assert.equal(r.brand, "Prensa local de imágenes");
+      assert.ok(/Sin solicitudes de red/.test(r.footer), "es footer");
+    }
     if (c.htmlLang !== "zh-CN") {
       assert.equal(r.chinese, 0, c.lang + ": no Chinese left in UI");
     } else {

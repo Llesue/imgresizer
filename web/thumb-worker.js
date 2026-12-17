@@ -25,7 +25,7 @@ function wasmMemBytes() {
 }
 
 function dropTileSession() {
-  if (tileSession && wasmReady && ex) {
+  if (tileSession && tileSession.ptr && wasmReady && ex) {
     try { ex.dealloc(tileSession.ptr, tileSession.total); } catch (_) { /* ignore */ }
   }
   tileSession = null;
@@ -73,29 +73,34 @@ function wasmProcessBytes(bytes, options) {
   const optsBytes = new TextEncoder().encode(JSON.stringify(options || {}));
   const total = 4 + optsBytes.length + bytes.length;
   const ptr = ex.alloc(total);
-  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
-  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
-  mem.set(optsBytes, 4);
-  mem.set(bytes, 4 + optsBytes.length);
-  ex.process(ptr, total);
-  const res = readResult();
-  ex.dealloc(ptr, total);
-  return res;
+  try {
+    const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+    new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
+    mem.set(optsBytes, 4);
+    mem.set(bytes, 4 + optsBytes.length);
+    ex.process(ptr, total);
+    return readResult();
+  } finally {
+    try { ex.dealloc(ptr, total); } catch (_) { /* ignore */ }
+  }
 }
 
 function wasmThumbResult(fnName, bytes) {
   if (!wasmReady || !ex || typeof ex[fnName] !== "function") return null;
   const ptr = ex.alloc(bytes.length);
-  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-  ex[fnName](ptr, bytes.length);
-  const res = readResult();
-  const meta = res.meta;
-  let bytesOut = null;
-  if (meta && meta.ok && res.payload && res.payload.length) {
-    bytesOut = res.payload.slice();
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    ex[fnName](ptr, bytes.length);
+    const res = readResult();
+    const meta = res.meta;
+    let bytesOut = null;
+    if (meta && meta.ok && res.payload && res.payload.length) {
+      bytesOut = res.payload.slice();
+    }
+    return bytesOut ? { bytes: bytesOut, meta } : null;
+  } finally {
+    try { ex.dealloc(ptr, bytes.length); } catch (_) { /* ignore */ }
   }
-  ex.dealloc(ptr, bytes.length);
-  return bytesOut ? { bytes: bytesOut, meta } : null;
 }
 
 function wasmTilesBytes(bytes, options) {
@@ -103,17 +108,20 @@ function wasmTilesBytes(bytes, options) {
   const optsBytes = new TextEncoder().encode(JSON.stringify(options || {}));
   const total = 4 + optsBytes.length + bytes.length;
   const ptr = ex.alloc(total);
-  new Uint8Array(ex.memory.buffer, ptr, total).set(optsBytes, 4);
-  const all = new Uint8Array(ex.memory.buffer, ptr, total);
-  all.set(bytes, 4 + optsBytes.length);
-  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
-  ex.tiles(ptr, total);
-  const res = readResult();
-  const meta = res.meta;
-  const payload = meta && meta.ok ? res.payload.slice() : null;
-  ex.dealloc(ptr, total);
-  if (!payload) throw metaError(meta, "无法生成瓦片");
-  return { meta, payload };
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, total).set(optsBytes, 4);
+    const all = new Uint8Array(ex.memory.buffer, ptr, total);
+    all.set(bytes, 4 + optsBytes.length);
+    new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
+    ex.tiles(ptr, total);
+    const res = readResult();
+    const meta = res.meta;
+    const payload = meta && meta.ok ? res.payload.slice() : null;
+    if (!payload) throw metaError(meta, "无法生成瓦片");
+    return { meta, payload };
+  } finally {
+    try { ex.dealloc(ptr, total); } catch (_) { /* ignore */ }
+  }
 }
 
 function wasmEmbeddedThumbnail(bytes) {
@@ -156,17 +164,34 @@ async function nativeTiles(file, msg) {
     const bw = bitmap.width || 0;
     const bh = bitmap.height || 0;
     if (!bw || !bh) throw new Error("无法生成瓦片");
+    if (bw * bh > 120_000_000) throw new Error("图片过大，无法生成高清瓦片");
     const size = Math.max(64, Math.min(2048, Math.round(Number(msg.options && msg.options.tileSize) || 1024)));
     const qRaw = Number(msg.options && msg.options.quality);
     const q = Math.min(1, Math.max(0.1, Number.isFinite(qRaw) && qRaw > 0 ? (qRaw > 1 ? qRaw / 100 : qRaw) : 0.85));
-    const name = String((file && file.name) || "");
-    const type = String((file && file.type) || "");
-    const alphaLike = /\.(png|webp|gif)$/i.test(name) || /^image\/(png|webp|gif)/i.test(type);
+    // Detect real transparency from a tiny probe instead of trusting the
+    // extension: opaque PNG/WebP/GIF should use JPEG tiles (much smaller).
+    let alphaLike = false;
+    try {
+      const probe = new OffscreenCanvas(64, 64);
+      const pctx = probe.getContext("2d");
+      if (pctx) {
+        pctx.clearRect(0, 0, 64, 64);
+        pctx.drawImage(bitmap, 0, 0, 64, 64);
+        const data = pctx.getImageData(0, 0, 64, 64).data;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] < 250) { alphaLike = true; break; }
+        }
+      }
+    } catch (_) {
+      const name = String((file && file.name) || "");
+      const type = String((file && file.type) || "");
+      alphaLike = /\.(png|webp|gif)$/i.test(name) || /^image\/(png|webp|gif)/i.test(type);
+    }
     const mime = alphaLike ? "image/png" : "image/jpeg";
     const cols = Math.ceil(bw / size);
     const rows = Math.ceil(bh / size);
     const tiles = [];
-    const chunks = [];
+    const tileBlobs = [];
     let off = 0;
     for (let ty = 0; ty < rows; ty++) {
       for (let tx = 0; tx < cols; tx++) {
@@ -179,15 +204,20 @@ async function nativeTiles(file, msg) {
         if (!ctx) throw new Error("无法创建画布");
         ctx.drawImage(bitmap, x, y, w, h, 0, 0, w, h);
         const blob = await c.convertToBlob({ type: mime, quality: alphaLike ? undefined : q });
-        const buf = new Uint8Array(await blob.arrayBuffer());
-        tiles.push({ x, y, w, h, off, len: buf.length });
-        chunks.push(buf);
-        off += buf.length;
+        tiles.push({ x, y, w, h, off, len: blob.size });
+        tileBlobs.push(blob);
+        off += blob.size;
       }
     }
+    // Allocate the final payload once and copy one tile at a time; keeping a
+    // separate Uint8Array per tile plus the payload doubled peak memory.
     const payload = new Uint8Array(off);
     let p = 0;
-    for (const ch of chunks) { payload.set(ch, p); p += ch.length; }
+    for (const blob of tileBlobs) {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      payload.set(buf, p);
+      p += buf.length;
+    }
     return {
       meta: {
         ok: true, format: "tiles", tile: size,
@@ -368,6 +398,12 @@ async function tryEmbeddedThumb(file, msg) {
     const haveBox = !!(msg.targetW > 0 && msg.targetH > 0);
     let tw = Math.max(1, Math.round(msg.targetW || 0));
     let th = Math.max(1, Math.round(msg.targetH || 0));
+    // A tiny embedded EXIF/Photoshop preview (e.g. 160x120) must not be
+    // upscaled into a blurry 240/360px thumbnail; fall back to normal decode.
+    if (haveBox && Math.max(bitmap.width, bitmap.height) < Math.max(tw, th)) {
+      if (bitmap.close) bitmap.close();
+      return null;
+    }
     if (!haveBox) {
       const side = Math.max(1, Math.round(msg.maxSide || 240));
       const orientation = Number(found.meta.orientation) || Number(msg.sourceOrientation) || 1;
@@ -437,6 +473,19 @@ async function nativeGenerate(file, msg, isPreview) {
     const bh = bitmap.height || 1;
     let tw = tw0;
     let th = th0;
+    // The decoded bitmap may be rotated by XMP that the inspector did not
+    // see. If its aspect disagrees with the requested box, recompute the
+    // target from the real bitmap instead of stretching it.
+    if (haveBox && tw > 0 && th > 0) {
+      const want = tw / th;
+      const got = bw / bh;
+      if (want > 0 && got > 0 && Math.abs(got - want) / want > 0.05) {
+        const maxSide = Math.max(tw, th);
+        const scale = Math.min(1, maxSide / Math.max(bw, bh));
+        tw = Math.max(1, Math.round(bw * scale));
+        th = Math.max(1, Math.round(bh * scale));
+      }
+    }
     if (!haveBox || !tw || !th) {
       const maxSide = Math.max(1, Math.round(msg.maxSide || 240));
       const scale = Math.min(1, maxSide / Math.max(bw, bh));
@@ -575,23 +624,35 @@ self.onmessage = async (event) => {
         const opts = new TextEncoder().encode(JSON.stringify(msg.options || {}));
         const total = 4 + opts.length + bytes.length;
         const ptr = ex.alloc(total);
-        const mem = new Uint8Array(ex.memory.buffer, ptr, total);
-        new DataView(ex.memory.buffer, ptr, 4).setUint32(0, opts.length, true);
-        mem.set(opts, 4);
-        mem.set(bytes, 4 + opts.length);
-        tileSession = { ptr, total, key: String(msg.key || "") };
-        let meta = { ok: true };
-        if (typeof ex.tiles_decode_session === "function") {
-          ex.tiles_decode_session(ptr, total);
-          const res = readResult();
-          meta = res.meta || { ok: false, error: "瓦片会话初始化失败" };
-          if (!meta.ok) {
-            if (typeof ex.tiles_reset === "function") { try { ex.tiles_reset(); } catch (_) { /* ignore */ } }
-            dropTileSession();
-            throw metaError(meta, "瓦片会话初始化失败");
+        try {
+          const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+          new DataView(ex.memory.buffer, ptr, 4).setUint32(0, opts.length, true);
+          mem.set(opts, 4);
+          mem.set(bytes, 4 + opts.length);
+          let meta = { ok: true };
+          if (typeof ex.tiles_decode_session === "function") {
+            ex.tiles_decode_session(ptr, total);
+            const res = readResult();
+            meta = res.meta || { ok: false, error: "瓦片会话初始化失败" };
+            if (!meta.ok) throw metaError(meta, "瓦片会话初始化失败");
           }
+          const jpeg = /\.jpe?g$/i.test(String(msg.file.name || "")) || /^image\/jpeg/i.test(String(msg.file.type || ""));
+          if (jpeg && typeof ex.tiles_decode_session === "function") {
+            // JPEG sessions keep decoded pixels in WASM; the compressed input
+            // buffer is no longer needed and can be freed immediately.
+            try { ex.dealloc(ptr, total); } catch (_) { /* ignore */ }
+            tileSession = { ptr: 0, total: 0, key: String(msg.key || "") };
+          } else {
+            tileSession = { ptr, total, key: String(msg.key || "") };
+          }
+          self.postMessage({ id: sid, ok: true, meta, wasmBytes: wasmMemBytes() });
+        } catch (openErr) {
+          // Never leave a half-initialised session or leaked input buffer.
+          try { if (typeof ex.tiles_reset === "function") ex.tiles_reset(); } catch (_) { /* ignore */ }
+          try { ex.dealloc(ptr, total); } catch (_) { /* ignore */ }
+          tileSession = null;
+          throw openErr;
         }
-        self.postMessage({ id: sid, ok: true, meta, wasmBytes: wasmMemBytes() });
         return;
       }
       if (!tileSession) throw new Error("瓦片会话尚未打开");
@@ -607,6 +668,7 @@ self.onmessage = async (event) => {
       self.postMessage({ id: sid, ok: true, meta, payload: out, wasmBytes: wasmMemBytes() }, [out]);
       return;
     } catch (err) {
+      await recoverWasm(err);
       const out = {
         id: sid, ok: false,
         error: String((err && err.message) || err || "无法生成瓦片"),
@@ -635,6 +697,7 @@ self.onmessage = async (event) => {
         : payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
       self.postMessage({ id, ok: true, meta: res.meta, payload: out, wasmBytes: wasmMemBytes() }, [out]);
     } catch (err) {
+      await recoverWasm(err);
       const out = { id, ok: false, error: String((err && err.message) || err || "无法生成瓦片"), wasmBytes: wasmMemBytes() };
       if (err && err.code) out.errorCode = err.code;
       if (err && err.args) out.errorArgs = err.args;
@@ -683,7 +746,8 @@ self.onmessage = async (event) => {
     if (!isPreview) {
       try {
         res = await tryEmbeddedThumb(file, msg);
-      } catch (_) {
+      } catch (thumbErr) {
+        await recoverWasm(thumbErr);
         res = null;
       }
     }

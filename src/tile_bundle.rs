@@ -28,6 +28,8 @@ pub struct TileBundle {
     pub alpha: bool,
     pub payload: Vec<u8>,
     pub tiles: Vec<TileRec>,
+    /// True when a range request was answered with a complete full bundle.
+    pub range_full_bundle: bool,
 }
 
 impl TileBundle {
@@ -39,7 +41,7 @@ impl TileBundle {
         tile: u32,
         alpha: bool,
     ) -> Self {
-        let tile = tile.max(64);
+        let tile = tile.clamp(64, 2048);
         let cols = dec_w.div_ceil(tile).max(1);
         let rows = dec_h.div_ceil(tile).max(1);
         TileBundle {
@@ -53,6 +55,7 @@ impl TileBundle {
             alpha,
             payload: Vec::new(),
             tiles: Vec::new(),
+            range_full_bundle: false,
         }
     }
 
@@ -65,7 +68,8 @@ impl TileBundle {
         raw: &[u8],
         quality: u8,
     ) -> Result<(), String> {
-        if w == 0 || h == 0 || raw.len() < w as usize * h as usize * 3 {
+        let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3));
+        if w == 0 || h == 0 || need.map_or(true, |n| raw.len() < n) {
             return Err("RGB tile buffer invalid".into());
         }
         let q = quality.clamp(1, 100);
@@ -86,6 +90,9 @@ impl TileBundle {
                 fallback
             }
         };
+        if x.checked_add(w).map_or(true, |v| v > self.dec_w) || y.checked_add(h).map_or(true, |v| v > self.dec_h) {
+            return Err("RGB tile out of bounds".into());
+        }
         self.append(x, y, w, h, out);
         Ok(())
     }
@@ -99,13 +106,17 @@ impl TileBundle {
         raw: &[u8],
         compression: CompressionType,
     ) -> Result<(), String> {
-        if w == 0 || h == 0 || raw.len() < w as usize * h as usize * 4 {
+        let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+        if w == 0 || h == 0 || need.map_or(true, |n| raw.len() < n) {
             return Err("RGBA tile buffer invalid".into());
         }
         let mut out = Vec::new();
         let enc = PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive);
         enc.write_image(raw, w, h, ExtendedColorType::Rgba8)
             .map_err(|e| e.to_string())?;
+        if x.checked_add(w).map_or(true, |v| v > self.dec_w) || y.checked_add(h).map_or(true, |v| v > self.dec_h) {
+            return Err("RGBA tile out of bounds".into());
+        }
         self.append(x, y, w, h, out);
         Ok(())
     }
@@ -154,7 +165,8 @@ impl TileBundle {
             "alpha": self.alpha,
             "codec": codec,
             "mime": mime,
-            "tiles": tiles
+            "tiles": tiles,
+            "range_full_bundle": self.range_full_bundle
         })
     }
 

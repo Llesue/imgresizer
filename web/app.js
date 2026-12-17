@@ -100,10 +100,10 @@
     5: t("转置（镜像后旋转 90°）"), 6: t("顺时针旋转 90°"), 7: t("逆时针旋转 90°（转置镜像）"),
     8: t("逆时针旋转 90°"),
   };
-  const THUMB_CACHE_VERSION = "t3";
-  const META_CACHE_VERSION = "i2";
-  const EXIF_CACHE_VERSION = "x2";
-  const TILE_CACHE_VERSION = "h1";
+  const THUMB_CACHE_VERSION = "t4";
+  const META_CACHE_VERSION = "i3";
+  const EXIF_CACHE_VERSION = "x3";
+  const TILE_CACHE_VERSION = "h2";
   const TILE_SIZE = 1024;
   const TILE_QUALITY = 85;
   // Recycle only workers whose WASM linear memory high-water is actually large:
@@ -117,6 +117,9 @@
   const THUMB_CACHE_QUOTA_RATIO = 0.05;
   const THUMB_CACHE_TARGET_RATIO = 0.8;
   const CACHE_MAX_IDLE_MS = 90 * 24 * 60 * 60 * 1000;
+  // EXIF/GPS/serial numbers are sensitive: keep them in the local cache for a
+  // much shorter period than thumbnails/image info.
+  const EXIF_CACHE_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
   const CACHE_TOUCH_INTERVAL_MS = 24 * 60 * 60 * 1000;
   const THUMB_QUALITY = 0.74;
 
@@ -181,6 +184,7 @@
     statSize: $("statSize"),
     rescanBtn: $("rescanBtn"),
     changeFolderBtn: $("changeFolderBtn"),
+    exportAgainBtn: $("exportAgainBtn"),
     summaryBanner: $("summaryBanner"),
     summaryStamp: $("summaryStamp"),
     summaryText: $("summaryText"),
@@ -261,6 +265,7 @@
     lbViewport: $("lbViewport"),
     lbImg: $("lbImg"),
     lbCanvas: $("lbCanvas"),
+    lb2dCanvas: $("lb2dCanvas"),
     lbPlaceholder: $("lbPlaceholder"),
     lbSpinner: $("lbSpinner"),
     lbTileLoading: $("lbTileLoading"),
@@ -284,6 +289,8 @@
   const state = {
     dirHandle: null,
     dirName: "",
+    dirKey: "",
+    importKey: "",
     items: [],
     activeId: null,
     status: "empty", // empty | scanning | ready | starting | processing
@@ -309,7 +316,16 @@
   let exifCollapsed = false;
   let exifRenderItemId = null;
   let lastSavedAt = null;
-  let cacheStats = { bytes: 0, count: 0, metaCount: 0, tileBytes: 0, tileCount: 0 };
+  let saveFailed = false;
+  let settingsCommitTimer = 0;
+  let settingsCommitPending = null;
+  let itemMap = new Map();
+  let zipBusy = false;
+  let zipAbort = null;
+  let zipProgress = 0;
+  let preparedShare = null;
+  let lastSummary = null;
+  let cacheStats = { bytes: 0, count: 0, metaCount: 0, tileBytes: 0, tileCount: 0, exifCount: 0, exifBytes: 0 };
   const benchEvents = [];
   function recordBench(kind, ms, extra) {
     const entry = { kind, ms: Math.round(Number(ms) || 0), at: Date.now() };
@@ -326,6 +342,8 @@
   let thumbCacheBudgetOverridden = false;
   let cacheMaintenancePromise = null;
   let cacheTrimming = false;
+  let tileTrimPromise = null;
+  let tileCacheEpoch = 0;
   let persistRequested = false;
   let customPresets = loadPresets();
   let recentDirs = [];
@@ -366,6 +384,7 @@
     // fit view; texture upgrades inside a batch must not touch the viewport.
     renderKey: "",
     presentedKey: "",
+    sessionEpoch: 0,
     viewLocked: false,
     forceImg: false,
     afterLoadActual: false,
@@ -394,6 +413,7 @@
   const CANVAS_TILE_BUDGET = 128 * 1024 * 1024;
   const lbTiles = {
     epoch: 0,
+    writeEpoch: 0,
     sourceKey: "",
     meta: null,
     building: false,
@@ -402,6 +422,7 @@
     visibleLoading: false,
     pending: new Set(),
     missing: new Set(),
+    uploadRetries: new Map(),
     tiffBands: false,
     bandNeedsSessionMeta: false,
     bandQueue: [],
@@ -514,6 +535,11 @@
     return FORMAT_LABEL[fmt] || String(fmt || "?").toUpperCase();
   }
 
+  function fmtClass(fmt) {
+    const safe = String(fmt || "").replace(/[^A-Za-z0-9_-]/g, "");
+    return `fmt-${safe || "unknown"}`;
+  }
+
   function hexToRgb(hex) {
     const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || "");
     if (!m) return [255, 255, 255];
@@ -548,7 +574,8 @@
           case "pdf": return t("这是 PDF 文档，不是图片");
           case "archive": return t("这是压缩包，不是图片");
           case "svg": return t("暂不支持 SVG 矢量图，请先转换为 JPG / PNG / TIFF");
-          default: return t("这是文本文件，不是图片");
+          case "text": return t("这是文本文件，不是图片");
+          default: return t("暂不支持此文件格式，请先转换为 JPG / PNG / TIFF");
         }
       }
       case "too_large":
@@ -664,11 +691,11 @@
   }
 
   function isBusy() {
-    return state.status === "scanning" || state.status === "processing" || state.status === "starting";
+    return zipBusy || state.status === "scanning" || state.status === "processing" || state.status === "starting";
   }
 
   function isMobileViewport() {
-    try { return window.matchMedia("(max-width: 760px)").matches; } catch (_) { return window.innerWidth <= 760; }
+    try { return window.matchMedia("(max-width: 840px)").matches; } catch (_) { return window.innerWidth <= 840; }
   }
 
   function isMobileLike() {
@@ -710,7 +737,7 @@
   let dbPromise = null;
   function openDb() {
     if (dbPromise) return dbPromise;
-    dbPromise = new Promise((resolve) => {
+    const p = new Promise((resolve) => {
       if (typeof indexedDB === "undefined") { resolve(null); return; }
       let req;
       try { req = indexedDB.open(DB_NAME, DB_VERSION); } catch (_) { resolve(null); return; }
@@ -729,26 +756,38 @@
       };
       req.onsuccess = () => {
         const db = req.result;
-        db.onversionchange = () => { try { db.close(); } catch (_) { /* ignore */ } };
+        const drop = () => { if (dbPromise === p) dbPromise = null; };
+        db.onversionchange = () => { try { db.close(); } catch (_) { /* ignore */ } drop(); };
+        db.onclose = drop;
         resolve(db);
       };
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onerror = () => { if (dbPromise === p) dbPromise = null; resolve(null); };
+      req.onblocked = () => { if (dbPromise === p) dbPromise = null; resolve(null); };
     });
+    dbPromise = p;
     return dbPromise;
   }
 
-  function idbGet(store, key) {
+  // Checked read: distinguishes a storage failure (ok:false) from a cache miss
+  // (ok:true, value:null). Most callers only need idbGet(), but tile/cache paths
+  // must not mistake a broken IndexedDB for "not cached".
+  function idbGetChecked(store, key) {
     return openDb().then((db) => {
-      if (!db) return null;
+      if (!db) return { ok: false, value: null };
       return new Promise((resolve) => {
         try {
-          const req = db.transaction(store, "readonly").objectStore(store).get(key);
-          req.onsuccess = () => resolve(req.result ?? null);
-          req.onerror = () => resolve(null);
-        } catch (_) { resolve(null); }
+          const tx = db.transaction(store, "readonly");
+          const req = tx.objectStore(store).get(key);
+          req.onsuccess = () => resolve({ ok: true, value: req.result ?? null });
+          req.onerror = () => resolve({ ok: false, value: null });
+          tx.onabort = () => resolve({ ok: false, value: null });
+        } catch (_) { resolve({ ok: false, value: null }); }
       });
-    }).catch(() => null);
+    }).catch(() => ({ ok: false, value: null }));
+  }
+
+  function idbGet(store, key) {
+    return idbGetChecked(store, key).then((r) => (r.ok ? r.value : null));
   }
 
   function idbGetAll(store) {
@@ -822,21 +861,26 @@
     }).catch(() => false);
   }
 
-  // Thumbnail + its lightweight index record in a single transaction.
+  // Thumbnail + its lightweight index record in a single transaction. Resolves
+  // with the previous index record (if any) so callers can update size/count
+  // without double-counting overwrites.
   function idbPutThumb(entry) {
     return openDb().then((db) => {
-      if (!db) return false;
+      if (!db) return { ok: false, old: null };
       return new Promise((resolve) => {
+        let old = null;
         try {
           const tx = db.transaction(["thumbs", "cacheIndex"], "readwrite");
+          const oldReq = tx.objectStore("cacheIndex").get(entry.key);
+          oldReq.onsuccess = () => { old = oldReq.result || null; };
           tx.objectStore("thumbs").put(entry, entry.key);
           tx.objectStore("cacheIndex").put({ key: entry.key, bytes: entry.bytes, lastUsed: entry.lastUsed }, entry.key);
-          tx.oncomplete = () => resolve(true);
-          tx.onerror = () => resolve(false);
-          tx.onabort = () => resolve(false);
-        } catch (_) { resolve(false); }
+          tx.oncomplete = () => resolve({ ok: true, old });
+          tx.onerror = () => resolve({ ok: false, old: null });
+          tx.onabort = () => resolve({ ok: false, old: null });
+        } catch (_) { resolve({ ok: false, old: null }); }
       });
-    }).catch(() => false);
+    }).catch(() => ({ ok: false, old: null }));
   }
 
   function idbPut(store, value, key) {
@@ -887,15 +931,59 @@
     }).catch(() => false);
   }
 
+  // Delete many keys from several stores in one atomic transaction.
+  function idbBatchDelete(stores, keys) {
+    return openDb().then((db) => {
+      if (!db || !keys.length) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(stores, "readwrite");
+          const names = Array.isArray(stores) ? stores : [stores];
+          for (const name of names) {
+            const os = tx.objectStore(name);
+            for (const key of keys) os.delete(key);
+          }
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+    }).catch(() => false);
+  }
+
   // ------------------------------------------------- persistent tile/base cache
   function tileCachePrefix(sourceKey) {
     return `tile|${TILE_CACHE_VERSION}|${sourceKey}|`;
   }
 
+  function touchTileRecord(key, rec) {
+    const now = Date.now();
+    if (!rec || now - (Number(rec.lastUsed) || 0) < CACHE_TOUCH_INTERVAL_MS) return;
+    const next = { ...rec, lastUsed: now };
+    const bytes = Number(next.bytes) || (next.blob && next.blob.size) || (next.kind === "meta" ? 256 : 0);
+    const idx = { key, bytes, kind: next.kind || "tile", sourceKey: next.sourceKey || "", lastUsed: now };
+    openDb().then((db) => {
+      if (!db) return;
+      try {
+        const tx = db.transaction(["tiles", "tileIndex"], "readwrite");
+        tx.objectStore("tiles").put(next, key);
+        tx.objectStore("tileIndex").put(idx, key);
+        tx.onerror = () => {};
+        tx.onabort = () => {};
+      } catch (_) { /* ignore */ }
+    }).catch(() => {});
+  }
+
   async function tilePutEntries(entries) {
     if (!entries.length) return false;
+    const epoch = tileCacheEpoch;
+    const writeEpoch = lbTiles.writeEpoch || 0;
     const db = await openDb();
     if (!db) return false;
+    // A cache clear happened while this write was waiting: do not repopulate
+    // the just-cleared cache with stale in-flight data.
+    if (epoch !== tileCacheEpoch || writeEpoch !== (lbTiles.writeEpoch || 0)) return false;
+    const oldEntries = new Map();
     const ok = await new Promise((resolve) => {
       try {
         // Atomic across tile blobs and their lightweight index.
@@ -903,6 +991,10 @@
         const tiles = tx.objectStore("tiles");
         const index = tx.objectStore("tileIndex");
         for (const e of entries) {
+          // Read the previous index record first so overwrites do not inflate
+          // cacheStats (every band rewrites its meta record).
+          const oldReq = index.get(e.key);
+          oldReq.onsuccess = () => { if (oldReq.result) oldEntries.set(e.key, oldReq.result); };
           tiles.put(e.record, e.key);
           index.put({
             key: e.key, bytes: e.bytes, kind: e.kind, sourceKey: e.sourceKey,
@@ -915,22 +1007,57 @@
       } catch (_) { resolve(false); }
     });
     if (!ok) return false;
-    for (const e of entries) {
-      cacheStats.tileBytes += e.bytes;
-      if (e.kind === "tile") cacheStats.tileCount += 1;
+    if (cacheMaintenancePromise) {
+      // Maintenance snapshots the index; recount after it finishes instead of
+      // applying a delta that could double-count or vanish.
+      try { await cacheMaintenancePromise; } catch (_) { /* ignore */ }
+      if (cacheStatsLoaded) await recountCacheStats();
+    } else {
+      for (const e of entries) {
+        const old = oldEntries.get(e.key);
+        if (old) {
+          cacheStats.tileBytes = Math.max(0, cacheStats.tileBytes - (Number(old.bytes) || 0));
+          if (old.kind === "tile") cacheStats.tileCount = Math.max(0, cacheStats.tileCount - 1);
+        }
+        cacheStats.tileBytes += Number(e.bytes) || 0;
+        if (e.kind === "tile") cacheStats.tileCount += 1;
+      }
+      if (cacheStatsLoaded) updateCacheUI();
     }
-    if (cacheStatsLoaded) updateCacheUI();
+    if (cacheStats.tileBytes > TILE_CACHE_LIMIT) scheduleTileTrim();
     return true;
   }
 
+  async function tileGetMetaChecked(sourceKey) {
+    const key = tileCachePrefix(sourceKey) + "meta";
+    const r = await idbGetChecked("tiles", key);
+    if (!r.ok) return { ok: false, value: null };
+    const rec = r.value;
+    if (rec && rec.meta) {
+      touchTileRecord(key, rec);
+      return { ok: true, value: rec.meta };
+    }
+    return { ok: true, value: null };
+  }
+
   async function tileGetMeta(sourceKey) {
-    const rec = await idbGet("tiles", tileCachePrefix(sourceKey) + "meta");
-    return rec && rec.meta ? rec.meta : null;
+    return (await tileGetMetaChecked(sourceKey)).value;
+  }
+
+  async function tileGetBaseChecked(sourceKey, bw, bh) {
+    const key = tileCachePrefix(sourceKey) + `base|${bw}x${bh}`;
+    const r = await idbGetChecked("tiles", key);
+    if (!r.ok) return { ok: false, value: null };
+    const rec = r.value;
+    if (rec && rec.blob) {
+      touchTileRecord(key, rec);
+      return { ok: true, value: rec.blob };
+    }
+    return { ok: true, value: null };
   }
 
   async function tileGetBase(sourceKey, bw, bh) {
-    const rec = await idbGet("tiles", tileCachePrefix(sourceKey) + `base|${bw}x${bh}`);
-    return rec && rec.blob ? rec.blob : null;
+    return (await tileGetBaseChecked(sourceKey, bw, bh)).value;
   }
 
   async function tilePutBase(sourceKey, bw, bh, blob) {
@@ -942,8 +1069,16 @@
     }]);
   }
 
+  async function tileGetTileRecChecked(sourceKey, x, y) {
+    const key = tileCachePrefix(sourceKey) + `t|${x}_${y}`;
+    const r = await idbGetChecked("tiles", key);
+    if (!r.ok) return { ok: false, value: null };
+    if (r.value) touchTileRecord(key, r.value);
+    return { ok: true, value: r.value };
+  }
+
   async function tileGetTileRec(sourceKey, x, y) {
-    return idbGet("tiles", tileCachePrefix(sourceKey) + `t|${x}_${y}`);
+    return (await tileGetTileRecChecked(sourceKey, x, y)).value;
   }
 
   async function tilePutBundle(sourceKey, meta, payload) {
@@ -982,37 +1117,56 @@
     });
     const ok = await tilePutEntries(tiles);
     if (!ok) return false;
-    if (cacheStats.tileBytes > TILE_CACHE_LIMIT) trimTileCache().catch(() => { /* best effort */ });
     return true;
   }
 
-  async function trimTileCache() {
-    const index = await idbGetAll("tileIndex");
-    const live = [];
-    let total = 0;
-    for (const e of index) {
-      if (!e || typeof e.key !== "string") continue;
-      if (!e.key.startsWith(`tile|${TILE_CACHE_VERSION}|`)) continue;
-      const bytes = Number(e.bytes) || 0;
-      live.push({ key: e.key, bytes, kind: e.kind, lastUsed: Number(e.lastUsed) || 0 });
-      total += bytes;
-    }
-    if (total <= TILE_CACHE_LIMIT) return;
-    live.sort((a, b) => a.lastUsed - b.lastUsed);
-    const target = TILE_CACHE_LIMIT * 0.8;
-    let keptBytes = 0, keptTiles = 0;
-    for (const e of live) {
-      if (total > target) {
-        await idbDelete("tiles", e.key);
-        await idbDelete("tileIndex", e.key);
-        total = Math.max(0, total - e.bytes);
-      } else {
-        keptBytes += e.bytes;
-        if (e.kind === "tile") keptTiles += 1;
+  function scheduleTileTrim() {
+    if (tileTrimPromise) return;
+    trimTileCache();
+  }
+
+  // Trim tile/base/meta records to 80% of the budget. Serialized (single shared
+  // promise) and deletes blob+index atomically in one transaction.
+  function trimTileCache() {
+    if (tileTrimPromise) return tileTrimPromise;
+    tileTrimPromise = (async () => {
+      const index = await idbGetAll("tileIndex");
+      const live = [];
+      let total = 0;
+      for (const e of index) {
+        if (!e || typeof e.key !== "string") continue;
+        if (!e.key.startsWith(`tile|${TILE_CACHE_VERSION}|`)) continue;
+        const bytes = Number(e.bytes) || 0;
+        live.push({ key: e.key, bytes, kind: e.kind, lastUsed: Number(e.lastUsed) || 0 });
+        total += bytes;
       }
+      if (total <= TILE_CACHE_LIMIT) return;
+      live.sort((a, b) => a.lastUsed - b.lastUsed);
+      const target = TILE_CACHE_LIMIT * 0.8;
+      const evict = [];
+      for (const e of live) {
+        if (total <= target) break;
+        evict.push(e.key);
+        total = Math.max(0, total - e.bytes);
+      }
+      if (!evict.length) return;
+      await idbBatchDelete(["tiles", "tileIndex"], evict);
+      await refreshTileStats();
+    })().catch(() => { /* best effort */ }).finally(() => {
+      tileTrimPromise = null;
+    });
+    return tileTrimPromise;
+  }
+
+  async function refreshTileStats() {
+    const tileIndex = await idbGetAll("tileIndex");
+    let tileBytes = 0, tileCount = 0;
+    for (const e of tileIndex) {
+      if (!e || typeof e.key !== "string" || !e.key.startsWith(`tile|${TILE_CACHE_VERSION}|`)) continue;
+      tileBytes += Number(e.bytes) || 0;
+      if (e.kind === "tile") tileCount += 1;
     }
-    cacheStats.tileBytes = keptBytes;
-    cacheStats.tileCount = keptTiles;
+    cacheStats = { ...cacheStats, tileBytes, tileCount };
     updateCacheUI();
   }
 
@@ -1024,6 +1178,7 @@
     let slots = [];
     let everReady = false;
     let fatal = null;
+    let deathTimes = [];
     let readyResolved = false;
     let resolveReady, rejectReady;
     const ready = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
@@ -1133,7 +1288,14 @@
         try { job.reject(err); } catch (_) { /* ignore */ }
       }
       if (everReady && slot.canRespawn && !fatal) {
-        spawn(true, false);
+        // Bound respawn storms: repeated init failures within 10s make the
+        // pool fail explicitly instead of retrying forever with no backoff.
+        const now = Date.now();
+        deathTimes = deathTimes.filter((t) => now - t < 10000);
+        deathTimes.push(now);
+        if (deathTimes.length >= 5) { failAll(err); return; }
+        const delay = Math.min(1200, 120 * (2 ** (deathTimes.length - 1)));
+        setTimeout(() => { if (!fatal && slots.length === 0) spawn(true, false); }, delay);
       } else if (slots.length === 0) {
         failAll(err);
         return;
@@ -1149,7 +1311,9 @@
         worker = new Worker(url);
         URL.revokeObjectURL(url);
       } catch (err) {
-        if (first) failAll(err); else handleDeath({ dead: false, status: "init", worker: null, current: null, canRespawn: false }, err);
+        // A replacement slot that cannot be constructed must not shrink the
+        // pool silently: if no slot is alive, fail all queued work explicitly.
+        if (first || slots.length === 0) failAll(err);
         return false;
       }
       const slot = { worker, status: "init", current: null, dead: false, canRespawn };
@@ -1247,6 +1411,7 @@
     let queue = [];
     let slots = [];
     let fatal = null;
+    let everReady = false;
 
     function failAll(err) {
       if (!fatal) fatal = err;
@@ -1254,7 +1419,11 @@
       for (const job of pending) { try { job.reject(err); } catch (_) { /* ignore */ } }
       for (const s of slots) {
         if (s.busy) { const job = s.busy; s.busy = null; try { job.reject(err); } catch (_) { /* ignore */ } }
+        // Fatal: release idle worker instances (and their WASM memory) too.
+        s.dead = true;
+        try { s.worker.terminate(); } catch (_) { /* ignore */ }
       }
+      slots = [];
     }
 
     function abortError() {
@@ -1271,7 +1440,10 @@
         const j = queue[i];
         if (!j || j.cancelled) continue;
         if (j.heavy && hb) continue;
-        const p = Number(j.priority) || 0;
+        // Priority with aging: jobs waiting longer gain priority so bursts of
+        // higher-priority work cannot starve thumbnails/tiles indefinitely.
+        const age = j.enqueuedAt ? Math.min(2, (nowMs() - j.enqueuedAt) / 4000) : 0;
+        const p = (Number(j.priority) || 0) + age;
         if (p > bestPriority) { bestPriority = p; best = i; }
       }
       return best;
@@ -1282,7 +1454,7 @@
       slot.dead = true;
       try { slot.worker.terminate(); } catch (_) { /* ignore */ }
       slots = slots.filter((s) => s !== slot);
-      if (!fatal) spawn();
+      if (!fatal) spawn(true);
     }
 
     function pump() {
@@ -1339,7 +1511,7 @@
         try { slot.worker.terminate(); } catch (_) { /* ignore */ }
         slots = slots.filter((s) => s !== slot);
         try { job.reject(abortError()); } catch (_) { /* ignore */ }
-        if (!fatal) spawn();
+        if (!fatal) spawn(true);
       }
       pump();
       return count;
@@ -1352,7 +1524,29 @@
       try { job.reject(err); } catch (_) { /* ignore */ }
     }
 
-    function spawn() {
+    function handleDeath(slot, err) {
+      if (slot.dead) return;
+      slot.dead = true;
+      try { slot.worker.terminate(); } catch (_) { /* ignore */ }
+      slots = slots.filter((s) => s !== slot);
+      if (slot.busy) {
+        const job = slot.busy;
+        slot.busy = null;
+        try { job.reject(err); } catch (_) { /* ignore */ }
+      }
+      // A worker that already booted can die from a one-off OOM/exception.
+      // Respawn a replacement instead of poisoning every later thumbnail,
+      // preview and lightbox decode for the rest of the session.
+      if (everReady && slot.canRespawn && !fatal) {
+        spawn(true);
+      } else if (slots.length === 0) {
+        failAll(err);
+        return;
+      }
+      pump();
+    }
+
+    function spawn(canRespawn = true) {
       if (fatal) return false;
       let worker, url;
       try {
@@ -1360,10 +1554,10 @@
         worker = new Worker(url);
         URL.revokeObjectURL(url);
       } catch (err) {
-        failAll(err);
+        if (slots.length === 0) failAll(err);
         return false;
       }
-      const slot = { worker, busy: null, dead: false, ready: false };
+      const slot = { worker, busy: null, dead: false, ready: false, canRespawn };
       slots.push(slot);
       worker.onmessage = (event) => {
         const msg = event.data;
@@ -1372,6 +1566,7 @@
           // Even if WASM init failed, native codecs in this worker remain
           // usable, so release queued jobs instead of deadlocking.
           slot.ready = true;
+          everReady = true;
           pump();
           return;
         }
@@ -1393,16 +1588,7 @@
       worker.onerror = (event) => {
         if (event && typeof event.preventDefault === "function") event.preventDefault();
         const err = new Error((event && event.message) || t("图像线程异常退出"));
-        slot.dead = true;
-        try { slot.worker.terminate(); } catch (_) { /* ignore */ }
-        slots = slots.filter((s) => s !== slot);
-        if (slot.busy) {
-          const job = slot.busy;
-          slot.busy = null;
-          try { job.reject(err); } catch (_) { /* ignore */ }
-        }
-        if (slots.length === 0) failAll(err);
-        else { spawn(); pump(); }
+        handleDeath(slot, err);
       };
       workerClient.loadWasmModule().then((mod) => {
         if (slot.dead) return;
@@ -1411,6 +1597,7 @@
         // WASM unavailable: unblock native-only jobs.
         if (slot.dead) return;
         slot.ready = true;
+        everReady = true;
         pump();
       });
       return true;
@@ -1422,7 +1609,7 @@
       let guard = 0;
       while (slots.length < target && guard++ < 8) {
         bootstrapped = true;
-        if (!spawn()) break;
+        if (!spawn(true)) break;
         if (fatal) break;
       }
     }
@@ -1458,17 +1645,21 @@
     }
 
     function enqueueJob(job, front) {
+      // Create the Promise and hook its setters BEFORE pump(): a synchronous
+      // postMessage failure inside pump() must reject this job instead of
+      // calling undefined handlers and leaving the promise pending forever.
+      const promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
       if (front) queue.unshift(job);
       else queue.push(job);
       pump();
-      return new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      return promise;
     }
 
     function request(file, targetW, targetH, quality, meta) {
       ensure(thumbPoolSize());
       if (fatal) return Promise.reject(fatal);
       const job = {
-        id: ++seq, type: "thumb", file, targetW, targetH, quality, priority: 1,
+        id: ++seq, type: "thumb", file, targetW, targetH, quality, priority: 1, enqueuedAt: nowMs(),
         heavy: heavyImageJob(meta, file, "thumb"),
         ...metaFields(meta), resolve: null, reject: null,
       };
@@ -1494,7 +1685,7 @@
       if (fatal) return Promise.reject(fatal);
       const job = {
         id: ++seq, type: "preview", file, targetW, targetH, quality: PREVIEW_QUALITY,
-        format, background, priority: 2, heavy: heavyImageJob(meta, file, "preview"),
+        format, background, priority: 2, heavy: heavyImageJob(meta, file, "preview"), enqueuedAt: nowMs(),
         ...metaFields(meta), resolve: null, reject: null,
       };
       return enqueueJob(job, true);
@@ -1507,7 +1698,7 @@
       ensure(thumbPoolSize());
       if (fatal) return Promise.reject(fatal);
       const job = {
-        id: ++seq, type: "tiles", file, options: options || {}, priority: 0, heavy: true,
+        id: ++seq, type: "tiles", file, options: options || {}, priority: 0, heavy: true, enqueuedAt: nowMs(),
         tag: tag || "", ...metaFields(meta), resolve: null, reject: null,
       };
       return enqueueJob(job, false);
@@ -1569,6 +1760,17 @@
         const msg = event.data;
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "ready") {
+          // wasm:false means the shared core failed to instantiate; tile
+          // sessions cannot work, so reject with the real cause now.
+          if (msg.wasm === false) {
+            if (initReject) {
+              const r = initReject;
+              initResolve = null;
+              initReject = null;
+              r(new Error(msg.error || t("瓦片会话初始化失败")));
+            }
+            return;
+          }
           if (initResolve) {
             const r = initResolve;
             initResolve = null;
@@ -1599,6 +1801,7 @@
         try { job.reject(err); } catch (_) { /* ignore */ }
       };
       w.onerror = (event) => {
+        if (worker !== w) return;
         if (event && typeof event.preventDefault === "function") event.preventDefault();
         const err = new Error((event && event.message) || t("图像线程异常退出"));
         failAll(err);
@@ -1610,18 +1813,23 @@
       }).catch((err) => {
         if (worker !== w) return;
         failAll(err);
+        close();
       });
       return initPromise;
     }
 
     function request(type, payload) {
       const p = spawn();
+      // Capture this session's worker instance: a synchronous close()+respawn
+      // before the promise microtask runs must not route the old request to the
+      // new worker or mix its pending Map.
+      const session = worker;
       return p.then(() => new Promise((resolve, reject) => {
-        if (!worker) { reject(new Error(t("处理核心尚未就绪"))); return; }
+        if (!session || session !== worker) { reject(new Error(t("处理核心尚未就绪"))); return; }
         const id = ++seq;
         pending.set(id, { resolve, reject });
         try {
-          worker.postMessage({ id, type, ...payload });
+          session.postMessage({ id, type, ...payload });
         } catch (err) {
           pending.delete(id);
           reject(err);
@@ -1652,7 +1860,8 @@
         try { r(err); } catch (_) { /* ignore */ }
       }
       if (w) {
-        try { w.postMessage({ type: "tile-close" }); } catch (_) { /* ignore */ }
+        // terminate() immediately releases the WASM instance and session
+        // memory; posting tile-close first would never be processed.
         try { w.terminate(); } catch (_) { /* ignore */ }
       }
     }
@@ -1729,9 +1938,15 @@
   }
 
   function saveSettings() {
-    lastSavedAt = new Date();
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) { /* ignore */ }
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      saveFailed = false;
+      lastSavedAt = new Date();
+    } catch (_) {
+      saveFailed = true;
+    }
     updateSaveIndicator();
+    return !saveFailed;
   }
 
   function loadPresets() {
@@ -1752,7 +1967,12 @@
   }
 
   function savePresets() {
-    try { localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets)); } catch (_) { /* ignore */ }
+    try {
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function allPresets() {
@@ -1814,11 +2034,13 @@
     let dirty = false;
     if (preset) dirty = !recipeEqual(snapshotRecipe(settings), normalizeRecipe(preset.recipe));
     const clock = lastSavedAt
-      ? lastSavedAt.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      ? lastSavedAt.toLocaleTimeString(I18N.lang === "zh-CN" ? "zh-CN" : I18N.lang, { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
       : "";
     ui.saveIndicator.classList.toggle("is-dirty", dirty);
-    ui.saveIndicator.classList.toggle("is-saved", !dirty);
-    if (dirty) ui.saveIndicatorText.textContent = t("已自动保存 · 配方已修改{clock}", { clock: clock || "" });
+    ui.saveIndicator.classList.toggle("is-saved", !dirty && !saveFailed);
+    ui.saveIndicator.classList.toggle("is-error", saveFailed);
+    if (saveFailed) ui.saveIndicatorText.textContent = t("设置保存失败：浏览器存储不可用或已满");
+    else if (dirty) ui.saveIndicatorText.textContent = t("已自动保存 · 配方已修改{clock}", { clock: clock || "" });
     else ui.saveIndicatorText.textContent = t("设置已自动保存{clock}", { clock: clock ? ` · ${clock}` : "" });
   }
 
@@ -1887,19 +2109,25 @@
       return;
     }
     const recipe = snapshotRecipe(settings);
-    let preset = customPresets.find((p) => p.name === name);
-    const existed = !!preset;
+    const existing = customPresets.find((p) => p.name === name);
+    const existed = !!existing;
     if (!existed && customPresets.length >= 40) {
       toast(t("自定义配方已达上限（40 个），请先删除不用的配方"), "error", 3200);
       return;
     }
-    if (preset) {
-      preset.recipe = recipe;
-    } else {
-      preset = { id: `custom:${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`, name, builtin: false, recipe };
-      customPresets.push(preset);
+    const preset = existed
+      ? { ...existing, recipe }
+      : { id: `custom:${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`, name, builtin: false, recipe };
+    const prevList = customPresets;
+    customPresets = existed
+      ? customPresets.map((p) => (p.id === existing.id ? preset : p))
+      : [...customPresets, preset];
+    if (!savePresets()) {
+      customPresets = prevList;
+      renderSettings();
+      toast(t("保存配方失败：浏览器存储不可用或已满"), "error", 3600);
+      return;
     }
-    savePresets();
     settings.activePreset = preset.id;
     saveSettings();
     closePresetForm();
@@ -1911,8 +2139,14 @@
     if (isBusy()) return;
     const preset = findPreset(settings.activePreset);
     if (!preset || preset.builtin) return;
+    const prevList = customPresets;
     customPresets = customPresets.filter((p) => p.id !== preset.id);
-    savePresets();
+    if (!savePresets()) {
+      customPresets = prevList;
+      renderSettings();
+      toast(t("删除配方失败：浏览器存储不可用或已满"), "error", 3600);
+      return;
+    }
     settings.activePreset = "";
     saveSettings();
     closePresetForm();
@@ -1943,7 +2177,7 @@
   }
 
   async function addRecentDir(handle) {
-    if (!handle) return;
+    if (!handle) return "";
     const name = handle.name || t("未命名文件夹");
     let id = null;
     for (const e of recentDirs) {
@@ -1953,7 +2187,10 @@
         if (typeof handle.isSameEntry === "function" && typeof e.handle.isSameEntry === "function") {
           same = await handle.isSameEntry(e.handle);
         } else {
-          same = e.handle === handle;
+          // Real File System Access handles implement isSameEntry, so distinct
+          // same-named folders stay separate. Fall back to the name only for
+          // non-FSA handle mocks that cannot tell identity.
+          same = e.handle === handle || (!!name && e.name === name);
         }
       } catch (_) {
         same = false;
@@ -1968,6 +2205,7 @@
     // Mock handles (tests) are not structured-cloneable; real handles persist fine.
     idbPut("handles", entry, id).catch(() => {});
     renderEmptyModeUI();
+    return id;
   }
 
   function renderRecentUI() {
@@ -1994,8 +2232,8 @@
       ? t("从相册或文件选择图片，全选、设定规则，处理完成后导出 ZIP 或直接分享。原始文件不会被改动。")
       : t("选择图片所在的目录。我们只读取其中的图片，处理结果写回同目录或子文件夹——全程在本机浏览器内完成。");
     ui.emptyNotes.innerHTML = importMode
-      ? t("<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机内存中处理，不会上传</li><li>可导出 ZIP，或通过系统分享面板发送</li>")
-      : t("<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机内存中处理，不会上传</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>");
+      ? t("<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>可导出 ZIP，或通过系统分享面板发送</li>")
+      : t("<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>");
     ui.dirModeActions.hidden = importMode;
     ui.importModeActions.hidden = !importMode;
     ui.dirModeBtn.hidden = !supportsFSA;
@@ -2026,6 +2264,33 @@
     const next = supportsFSA ? !!on : true;
     if (state.importMode === next) return;
     state.importMode = next;
+    // Switching modes abandons the current folder/import batch: invalidate any
+    // in-flight scan and clear stale items so the other mode never inherits
+    // items it has no directory handle (or import batch) for.
+    state.scanSeq++;
+    state.dirHandle = null;
+    state.dirName = "";
+    state.dirKey = "";
+    state.importKey = "";
+    setItems([]);
+    state.activeId = null;
+    state.status = "empty";
+    state.cancelRequested = false;
+    scanUi.cancel();
+    releaseThumbs();
+    closeLightbox();
+    clearPreview();
+    renderExifPanel(null);
+    hideProgress();
+    ui.summaryBanner.hidden = true;
+    ui.summaryActions.hidden = true;
+    ui.folderName.textContent = t("尚未选择");
+    ui.folderName.classList.add("is-empty");
+    ui.rescanBtn.hidden = true;
+    ui.changeFolderBtn.hidden = true;
+    applyView({ animate: false });
+    ui.viewSeg.hidden = true;
+    ui.emptyState.hidden = false;
     renderEmptyModeUI();
     renderSettings();
     refreshStats();
@@ -2206,11 +2471,42 @@
     ui.actionSummary.classList.toggle("is-error", isErr);
     const noSource = state.importMode ? false : !state.dirHandle;
     ui.startBtn.disabled = busy || wasmFailed || noSource || !n || !!err || state.status !== "ready";
+    const cancellable = state.status === "processing" || state.status === "scanning";
     ui.cancelBtn.hidden = state.status !== "processing";
     ui.cancelBtn.disabled = state.cancelRequested;
-    ui.cancelBtnMain.hidden = state.status !== "processing";
+    ui.cancelBtnMain.hidden = !cancellable;
     ui.cancelBtnMain.disabled = state.cancelRequested;
     syncMobileBar();
+    syncExportEntry();
+  }
+
+  // Bulk checkbox sync, throttled for continuous settings input. Only the
+  // visible view's checkboxes are touched (the hidden container keeps its own
+  // state and is rebuilt when the user switches back).
+  function syncSelectableCheckboxes(busy) {
+    if (!state.items.length) return;
+    const rowsWrap = ui.fileRows;
+    const gridWrap = ui.thumbGrid;
+    const inList = rowsWrap && !rowsWrap.hidden && ui.tableWrap && !ui.tableWrap.hidden;
+    const inGrid = gridWrap && !gridWrap.hidden;
+    if (inList) {
+      for (const cb of rowsWrap.querySelectorAll('input[data-role="select"]')) {
+        const tr = cb.closest("tr");
+        const item = tr ? itemById(Number(tr.dataset.id)) : null;
+        const dis = busy || !item || !item.selectable;
+        if (cb.disabled !== dis) cb.disabled = dis;
+      }
+    }
+    if (inGrid) {
+      for (const cb of gridWrap.querySelectorAll('input[data-role="select"]')) {
+        const card = cb.closest(".thumb-card");
+        const item = card ? itemById(Number(card.dataset.id)) : null;
+        const on = !!(item && item.selected);
+        const dis = busy || !item || !item.selectable;
+        if (cb.checked !== on) cb.checked = on;
+        if (cb.disabled !== dis) cb.disabled = dis;
+      }
+    }
   }
 
   function renderSettings() {
@@ -2326,17 +2622,7 @@
     ui.changeFolderBtn.hidden = state.status === "empty" && !state.items.length && state.importMode;
     ui.pickBtn.disabled = busy || !supportsFSA || wasmFailed;
     ui.importPickBtn.disabled = busy || wasmFailed;
-    for (const cb of ui.fileRows.querySelectorAll('input[data-role="select"]')) {
-      const tr = cb.closest("tr");
-      const item = tr ? itemById(Number(tr.dataset.id)) : null;
-      cb.disabled = busy || !item || !item.selectable;
-    }
-    for (const cb of ui.thumbGrid.querySelectorAll('input[data-role="select"]')) {
-      const card = cb.closest(".thumb-card");
-      const item = card ? itemById(Number(card.dataset.id)) : null;
-      cb.checked = !!(item && item.selected);
-      cb.disabled = busy || !item || !item.selectable;
-    }
+    syncSelectableCheckboxes(busy);
     renderPresetSelect();
     updateSaveIndicator();
     updateCacheUI();
@@ -2347,19 +2633,46 @@
   // ------------------------------------------------------------- state resets
   function hideSummary() {
     ui.summaryBanner.hidden = true;
+    syncExportEntry();
   }
 
   function showSummary(stamp, text, opts = {}) {
+    lastSummary = { stamp, text, opts: { ...opts } };
     ui.summaryStamp.textContent = stamp;
     ui.summaryText.innerHTML = text;
     const showActions = !!opts.actions && exportableDoneCount() > 0;
     ui.summaryActions.hidden = !showActions;
     if (ui.shareZipBtn) {
       let canShare = false;
-      try { canShare = typeof navigator.share === "function" && typeof navigator.canShare === "function"; } catch (_) { canShare = false; }
+      try { canShare = canShareZipFiles(); } catch (_) { canShare = false; }
       ui.shareZipBtn.hidden = !showActions || !canShare;
     }
     ui.summaryBanner.hidden = false;
+    syncExportEntry();
+  }
+
+  function restoreSummary() {
+    if (!state.importMode || exportableDoneCount() <= 0) return;
+    if (lastSummary) showSummary(lastSummary.stamp, lastSummary.text, lastSummary.opts);
+    else showSummary(
+      t("可导出"),
+      t("成功处理 <b>{ok}</b> 张图片。{tail}", {
+        ok: exportableDoneCount(),
+        tail: t("点击「下载 ZIP」保存到本机，或使用系统分享。"),
+      }),
+      { actions: true }
+    );
+    updateSummaryActions();
+  }
+
+  // Desktop import mode otherwise loses its only export entry once the user
+  // closes the summary banner.
+  function syncExportEntry() {
+    if (!ui.exportAgainBtn) return;
+    const canExport = state.importMode && exportableDoneCount() > 0;
+    const bannerHidden = ui.summaryBanner.hidden || ui.summaryActions.hidden;
+    ui.exportAgainBtn.hidden = !(canExport && bannerHidden);
+    ui.exportAgainBtn.disabled = zipBusy || isBusy();
   }
 
   function resetRunStates() {
@@ -2373,7 +2686,12 @@
         changed = true;
       }
     }
+    if (changed) {
+      preparedShare = null;
+      lastSummary = null;
+    }
     if (!ui.summaryBanner.hidden) { ui.summaryBanner.hidden = true; changed = true; }
+    if (changed) syncExportEntry();
     return changed;
   }
 
@@ -2385,17 +2703,88 @@
       s.background, s.noUpscale].join("|");
   }
 
-  function commitSettings({ rows = false } = {}) {
+  function syncLiveSettingsUI() {
+    if (!settings.suffixEdited) settings.suffix = buildAutoSuffix(settings);
+    if (ui.suffixInput && document.activeElement !== ui.suffixInput && ui.suffixInput.value !== settings.suffix) {
+      ui.suffixInput.value = settings.suffix;
+    }
+    if (ui.qualityOut) ui.qualityOut.textContent = String(settings.quality);
+    if (ui.bgHex) ui.bgHex.textContent = settings.background.toUpperCase();
+    if (ui.dimExampleOut) {
+      const ex = computeDims(4000, 3000, settings);
+      ui.dimExampleOut.textContent = `${ex.w} × ${ex.h}`;
+    }
+    const hero = heroTexts();
+    if (ui.heroRecipe) ui.heroRecipe.textContent = hero.line;
+    if (ui.heroRecipeSub) ui.heroRecipeSub.textContent = hero.sub;
+    updateSaveIndicator();
+    const active = findPreset(settings.activePreset);
+    if (ui.presetSaveBtn) {
+      ui.presetSaveBtn.classList.toggle("is-dirty", !!(active && !recipeEqual(snapshotRecipe(settings), normalizeRecipe(active.recipe))));
+    }
+  }
+
+  // Continuous input events (sliders, typing) only update the settings object
+  // and lightweight feedback immediately; the expensive work (localStorage
+  // write, full renderSettings, grid/table rebuild, preview refresh) is
+  // coalesced to one trailing call.
+  function scheduleSettingsCommit({ rows = false } = {}) {
+    if (!settings.suffixEdited) settings.suffix = buildAutoSuffix(settings);
+    const hadRun = resetRunStates();
+    if (hadRun) rows = true;
+    syncLiveSettingsUI();
+    if (!settingsCommitPending) settingsCommitPending = { rows: false };
+    if (rows) settingsCommitPending.rows = true;
+    if (settingsCommitTimer) clearTimeout(settingsCommitTimer);
+    settingsCommitTimer = setTimeout(() => {
+      settingsCommitTimer = 0;
+      flushSettingsCommit();
+    }, 180);
+  }
+
+  function flushSettingsCommit() {
+    if (settingsCommitTimer) { clearTimeout(settingsCommitTimer); settingsCommitTimer = 0; }
+    const pending = settingsCommitPending;
+    settingsCommitPending = null;
+    if (!pending) return;
+    commitSettingsNow({ rows: pending.rows });
+  }
+
+  function commitSettingsNow({ rows = false } = {}) {
     if (!settings.suffixEdited) settings.suffix = buildAutoSuffix(settings);
     const hadRun = resetRunStates();
     if (hadRun) rows = true;
     saveSettings();
     renderSettings();
-    if (rows) applyView({ animate: false });
+    if (rows) {
+      // Preserve the scroll position of the active view so dragging a setting
+      // does not jump the user back to the top of a large folder.
+      const scroller = settings.view === "list" ? ui.tableWrap : ui.gridWrap;
+      const top = scroller ? scroller.scrollTop : 0;
+      applyView({ animate: false });
+      if (scroller) scroller.scrollTop = top;
+    }
     refreshStats();
     const sig = previewSignature();
-    if (sig !== lastPreviewSig) renderPreviewDebounced(150);
+    if (sig !== lastPreviewSig) {
+      renderPreviewDebounced(150);
+    } else if (state.activeId != null) {
+      const item = itemById(state.activeId);
+      if (item) {
+        renderPreviewInfo(item);
+        renderExifPanel(item);
+      }
+    }
     if (lb.open) refreshLightboxMeta();
+  }
+
+  function commitSettings({ rows = false } = {}) {
+    if (settingsCommitTimer) { clearTimeout(settingsCommitTimer); settingsCommitTimer = 0; }
+    if (settingsCommitPending) {
+      if (settingsCommitPending.rows) rows = true;
+      settingsCommitPending = null;
+    }
+    commitSettingsNow({ rows });
   }
 
   // ------------------------------------------------------------- stats/selection
@@ -2433,8 +2822,14 @@
   }
 
   // ------------------------------------------------------------- table render
+  function setItems(list) {
+    preparedShare = null;
+    state.items = list || [];
+    itemMap = new Map(state.items.map((it) => [it.id, it]));
+  }
+
   function itemById(id) {
-    return state.items.find((i) => i.id === id) || null;
+    return itemMap.get(id) || null;
   }
 
   function rowEl(id) {
@@ -2455,7 +2850,7 @@
     if (item.status === "error") classes.push("is-unreadable");
 
     const inFmt = meta ? meta.format : guessFormat(item.name);
-    const chipCls = meta || item.status !== "error" ? `fmt-${esc(inFmt)}` : "fmt-error";
+    const chipCls = esc(meta || item.status !== "error" ? safeFormatClass(inFmt) : "fmt-error");
     const chipText = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
     const rel = item.dirRel.length ? item.dirRel.join("/") + " / " : t("根目录");
     const orient = meta && meta.orientation && meta.orientation !== 1 ? t(" · EXIF 方向 {n}", { n: meta.orientation }) : "";
@@ -2466,7 +2861,7 @@
     let origHtml = `<div class="dims">—</div>`;
     if (meta) {
       const mp = (meta.pixels / 1e6).toFixed(1);
-      origHtml = `<div class="dims">${meta.width} × ${meta.height}<small>${mp} MP</small></div>`;
+      origHtml = `<div class="dims">${esc(meta.width)} × ${esc(meta.height)}<small>${esc(mp)} MP</small></div>`;
     } else if (item.status === "inspecting") {
       origHtml = `<div class="dims">—<small>${t("读取中")}</small></div>`;
     }
@@ -2476,13 +2871,15 @@
       const pred = computeDims(meta.width, meta.height, settings);
       const predFmt = resolveOutFormat(meta.format, settings.format);
       const done = item.status === "done" && item.result ? item.result.meta : null;
-      const ow = done ? done.width_out : pred.w;
-      const oh = done ? done.height_out : pred.h;
-      const ofmt = done ? done.format_out : predFmt;
+      // Worker replies are treated as untrusted input: coerce numeric
+      // dimensions and whitelist the format before interpolating.
+      const ow = done ? Number(done.width_out) || 0 : pred.w;
+      const oh = done ? Number(done.height_out) || 0 : pred.h;
+      const ofmt = done ? (FORMAT_LABEL[String(done.format_out)] ? String(done.format_out) : predFmt) : predFmt;
       const changed = ow !== meta.width || oh !== meta.height;
       const pct = meta.width > 0 ? Math.round((ow / meta.width) * 100) : 100;
       const small = `${fmtLabel(ofmt)} · ${changed ? pct + "%" : t("原尺寸")}`;
-      outHtml = `<div class="dims out${changed ? " is-changed" : ""}">${ow} × ${oh}<small>${esc(small)}</small></div>`;
+      outHtml = `<div class="dims out${changed ? " is-changed" : ""}">${esc(ow)} × ${esc(oh)}<small>${esc(small)}</small></div>`;
     }
 
     let sizeHtml = `<span class="size-main">${item.size ? formatBytes(item.size) : "—"}</span>`;
@@ -2527,7 +2924,7 @@
     const cbDisabled = busy || !item.selectable;
     const aria = esc(t("选择 {name}", { name: item.name }));
     const style = index < 24 ? ` style="--i:${index}"` : "";
-    return `<tr data-id="${item.id}" class="${classes.join(" ")}"${style}>` +
+    return `<tr data-id="${item.id}" class="${classes.join(" ")}" tabindex="0"${style}>` +
       `<td class="col-check"><label class="check"><input type="checkbox" data-role="select" ${item.selected ? "checked" : ""} ${cbDisabled ? "disabled" : ""} aria-label="${aria}"><span></span></label></td>` +
       `<td class="col-file">${fileName}${fileSubEl}</td>` +
       `<td class="col-dims">${origHtml}</td>` +
@@ -2588,6 +2985,12 @@
     return base;
   }
 
+  function safeFormatClass(fmt) {
+    // Only A-Za-z0-9_- can reach the class attribute (defends against
+    // tampered IndexedDB metadata injecting extra attributes).
+    return /^[A-Za-z0-9_-]+$/.test(String(fmt || "")) ? `fmt-${fmt}` : "fmt-unknown";
+  }
+
   function thumbHtml(item, index) {
     const busy = isBusy();
     const meta = item.meta;
@@ -2598,7 +3001,7 @@
     if (item.status === "error") classes.push("is-unreadable");
 
     const inFmt = meta ? meta.format : guessFormat(item.name);
-    const chipCls = meta || item.status !== "error" ? `fmt-${inFmt}` : "fmt-error";
+    const chipCls = esc(meta || item.status !== "error" ? safeFormatClass(inFmt) : "fmt-error");
     const chipText = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
     const cbDisabled = busy || !item.selectable;
     const aria = esc(t("选择 {name}", { name: item.name }));
@@ -2607,7 +3010,7 @@
     const errText = thumbMetaErrorText(item);
     const num = String(index + 1).padStart(2, "0");
     const style = index < 40 ? ` style="--i:${index}"` : "";
-    return `<article class="${classes.join(" ")}" data-id="${item.id}"${style}>` +
+    return `<article class="${classes.join(" ")}" data-id="${item.id}" tabindex="0"${style}>` +
       `<div class="thumb-frame">` +
         `<div class="thumb-ph"${hasThumb ? " hidden" : ""}>${thumbPhHtml(item)}</div>` +
         `<img class="thumb-img${hasThumb ? " is-revealing" : ""}" alt="" draggable="false"${hasThumb ? ` src="${esc(item.thumbUrl)}"` : " hidden"}>` +
@@ -2640,7 +3043,7 @@
     const inFmt = meta ? meta.format : guessFormat(item.name);
     const chip = card.querySelector(".thumb-fmt");
     if (chip) {
-      chip.className = `fmt-chip thumb-fmt ${meta || item.status !== "error" ? `fmt-${inFmt}` : "fmt-error"}`;
+      chip.className = `fmt-chip thumb-fmt ${meta || item.status !== "error" ? safeFormatClass(inFmt) : "fmt-error"}`;
       chip.textContent = item.status === "error" ? "ERR" : (fmtLabel(inFmt) || "?");
     }
     const dims = card.querySelector(".thumb-dims");
@@ -2695,12 +3098,12 @@
   }
 
   function renderGrid({ animate = false } = {}) {
+    const gen = ++gridRenderGen;
     disconnectThumbObserver();
     ui.thumbGrid.classList.toggle("no-row-anim", !animate);
     ui.thumbGrid.innerHTML = "";
     const items = state.items;
     if (!items.length || settings.view !== "grid" || ui.gridWrap.hidden) return;
-    const gen = ++gridRenderGen;
     const attachObserver = () => {
       if (gen !== gridRenderGen || settings.view !== "grid") return;
       if (typeof IntersectionObserver === "function") {
@@ -2763,8 +3166,16 @@
     // Visibility is decided exclusively by IntersectionObserver. Reading
     // getBoundingClientRect right after patchCard forced a synchronous reflow
     // for every single image during scanning and processing.
-    if (!thumbObserver || state.items.length <= 40) thumbVisible.add(item.id);
-    if (!thumbObserver || thumbVisible.has(item.id)) queueThumb(item);
+    if (!thumbObserver) {
+      // During chunked rendering of large folders the observer is attached
+      // only after all chunks are in the DOM; do not bypass lazy loading.
+      if (state.items.length <= 40) {
+        thumbVisible.add(item.id);
+        queueThumb(item);
+      }
+      return;
+    }
+    if (thumbVisible.has(item.id)) queueThumb(item);
   }
 
   function pumpThumbs() {
@@ -2783,7 +3194,7 @@
 
   function cacheFolderKey(item) {
     if (item && item.folderKey) return item.folderKey;
-    return state.importMode ? "import" : `dir:${state.dirName || ""}`;
+    return state.importMode ? `import:${state.importKey}` : `dir:${state.dirKey || state.dirName || ""}`;
   }
 
   function itemMtime(item) {
@@ -2801,27 +3212,51 @@
   function updateCacheUI() {
     if (!ui.cacheInfo) return;
     const meta = cacheStats.metaCount ? t(" · 信息 {n} 条", { n: cacheStats.metaCount }) : "";
+    const exif = cacheStats.exifCount ? t(" · EXIF {n} 条", { n: cacheStats.exifCount }) : "";
     const tiles = cacheStats.tileCount || cacheStats.tileBytes
       ? t(" · 高清瓦片 {n} 张 / {bytes}", { n: cacheStats.tileCount, bytes: formatBytes(cacheStats.tileBytes) })
       : "";
-    ui.cacheInfo.textContent = cacheStats.count || cacheStats.metaCount || tiles
-      ? t("缩略图缓存：{bytes}{count}{meta}{tiles}", { bytes: formatBytes(cacheStats.bytes), count: cacheStats.count ? t("（{n} 张）", { n: cacheStats.count }) : "", meta, tiles })
+    ui.cacheInfo.textContent = cacheStats.count || cacheStats.metaCount || cacheStats.exifCount || tiles
+      ? t("缩略图缓存：{bytes}{count}{meta}{exif}{tiles}", { bytes: formatBytes(cacheStats.bytes), count: cacheStats.count ? t("（{n} 张）", { n: cacheStats.count }) : "", meta, exif, tiles })
       : t("缩略图缓存：0 B");
-    ui.clearCacheBtn.disabled = isBusy() || (cacheStats.bytes <= 0 && cacheStats.count <= 0 && cacheStats.metaCount <= 0 && cacheStats.tileBytes <= 0);
+    ui.clearCacheBtn.disabled = isBusy() || (cacheStats.bytes <= 0 && cacheStats.count <= 0 && cacheStats.metaCount <= 0 && cacheStats.exifCount <= 0 && cacheStats.tileBytes <= 0);
+  }
+
+  // Recount every store from its lightweight index/keys. Used after maintenance
+  // or any write that raced with it; avoids drift from incremental deltas.
+  async function recountCacheStats() {
+    const [index, metaKeys, exifEntries, tileIndex] = await Promise.all([
+      idbGetAll("cacheIndex"),
+      idbKeys("meta"),
+      idbGetAll("exif"),
+      idbGetAll("tileIndex"),
+    ]);
+    let bytes = 0, count = 0;
+    for (const e of index) {
+      if (!e || typeof e.key !== "string" || !e.key.startsWith(`${THUMB_CACHE_VERSION}|`)) continue;
+      bytes += Number(e.bytes) || 0;
+      count += 1;
+    }
+    let metaCount = 0;
+    for (const key of metaKeys) if (typeof key === "string" && key.startsWith(`${META_CACHE_VERSION}|`)) metaCount++;
+    let tileBytes = 0, tileCount = 0;
+    for (const e of tileIndex) {
+      if (!e || typeof e.key !== "string" || !e.key.startsWith(`tile|${TILE_CACHE_VERSION}|`)) continue;
+      tileBytes += Number(e.bytes) || 0;
+      if (e.kind === "tile") tileCount += 1;
+    }
+    let exifCount = 0, exifBytes = 0;
+    for (const e of exifEntries) {
+      if (!e || typeof e.key !== "string" || !e.key.startsWith(`${EXIF_CACHE_VERSION}|`)) continue;
+      exifCount += 1;
+      exifBytes += Number(e.bytes) || (e.data ? JSON.stringify(e.data).length : 0);
+    }
+    cacheStats = { bytes, count, metaCount, tileBytes, tileCount, exifCount, exifBytes };
+    updateCacheUI();
   }
 
   async function loadThumbCacheStats() {
-    const index = await idbGetAll("cacheIndex");
-    const metas = await idbGetAll("meta");
-    const tileIndex = await idbGetAll("tileIndex");
-    let bytes = 0;
-    for (const e of index) bytes += Number(e && e.bytes) || 0;
-    let tileBytes = 0, tileCount = 0;
-    for (const e of tileIndex) {
-      tileBytes += Number(e && e.bytes) || 0;
-      if (e && e.kind === "tile") tileCount += 1;
-    }
-    cacheStats = { bytes, count: index.length, metaCount: metas.length, tileBytes, tileCount };
+    await recountCacheStats();
     cacheStatsLoaded = true;
     updateCacheUI();
   }
@@ -2876,7 +3311,19 @@
       // with no index record. A key cursor finds them without reading blobs.
       for (const key of await idbKeys("thumbs")) {
         if (indexed.has(key)) continue;
+        // A thumbnail can finish its atomic write after the index snapshot
+        // above. Re-index a fresh current-version blob instead of deleting it.
+        const rec = await idbGet("thumbs", key);
+        const lastUsed = Number(rec && rec.lastUsed) || 0;
+        if (rec && String(key).startsWith(thumbPrefix) && lastUsed && now - lastUsed <= CACHE_MAX_IDLE_MS) {
+          const bytes = cacheEntryBytes(rec);
+          index.push({ key, bytes, lastUsed });
+          indexed.add(key);
+          await idbPut("cacheIndex", { key, bytes, lastUsed }, key);
+          continue;
+        }
         await idbDelete("thumbs", key);
+        await idbDelete("cacheIndex", key);
       }
       const liveThumbs = [];
       let bytes = 0;
@@ -2921,12 +3368,13 @@
       for (const e of exifs) {
         const key = e && typeof e.key === "string" ? e.key : null;
         const lastUsed = Number(e && e.lastUsed) || 0;
-        if (!key || !key.startsWith(exifPrefix) || now - lastUsed > CACHE_MAX_IDLE_MS) {
+        if (!key || !key.startsWith(exifPrefix) || now - lastUsed > EXIF_CACHE_MAX_IDLE_MS) {
           if (key) await idbDelete("exif", key);
         }
       }
 
       const tileIndex = await idbGetAll("tileIndex");
+      const knownTileKeys = new Set();
       const liveTiles = [];
       let tileTotal = 0;
       for (const e of tileIndex) {
@@ -2939,13 +3387,22 @@
           }
           continue;
         }
+        knownTileKeys.add(key);
         const sz = Number(e.bytes) || 0;
         liveTiles.push({ key, bytes: sz, kind: e.kind || "", lastUsed });
         tileTotal += sz;
       }
+      // Tile blobs whose index record is gone (crash / interrupted clear) are
+      // invisible to the index loop and would otherwise stay forever.
+      for (const key of await idbKeys("tiles")) {
+        if (knownTileKeys.has(key)) continue;
+        // An atomic tilePutEntries write may have committed after the index
+        // snapshot; keep it if its index record exists now.
+        if (await idbGet("tileIndex", key)) continue;
+        await idbDelete("tiles", key);
+      }
       liveTiles.sort((a, b) => a.lastUsed - b.lastUsed);
       const tileTarget = TILE_CACHE_LIMIT * 0.8;
-      let tileBytes = 0, tileCount = 0;
       for (const e of liveTiles) {
         if (tileTotal > tileTarget) {
           await idbDelete("tiles", e.key);
@@ -2953,11 +3410,11 @@
           tileTotal = Math.max(0, tileTotal - e.bytes);
           continue;
         }
-        tileBytes += e.bytes;
-        if (e.kind === "tile") tileCount += 1;
       }
 
-      cacheStats = { bytes, count, metaCount, tileBytes, tileCount };
+      // Recount from the indexes so writes that raced with maintenance are
+      // reflected exactly once instead of being overwritten or double-counted.
+      await recountCacheStats();
       cacheStatsLoaded = true;
       updateCacheUI();
     })().catch(() => { /* cache is best-effort */ }).finally(() => {
@@ -2982,16 +3439,16 @@
       }
       live.sort((a, b) => a.lastUsed - b.lastUsed);
       const target = thumbCacheBudget * THUMB_CACHE_TARGET_RATIO;
-      let count = live.length;
+      const evict = [];
       for (const e of live) {
         if (bytes <= target) break;
-        await idbDelete("thumbs", e.key);
-        await idbDelete("cacheIndex", e.key);
+        evict.push(e.key);
         bytes = Math.max(0, bytes - e.bytes);
-        count = Math.max(0, count - 1);
       }
-      cacheStats = { ...cacheStats, bytes, count };
-      updateCacheUI();
+      if (evict.length) {
+        await idbBatchDelete(["thumbs", "cacheIndex"], evict);
+        await recountCacheStats();
+      }
     } finally {
       cacheTrimming = false;
     }
@@ -2999,16 +3456,32 @@
 
   async function clearThumbCache() {
     if (isBusy()) return;
-    await idbClear("thumbs");
-    await idbClear("cacheIndex");
-    await idbClear("meta");
-    await idbClear("exif");
-    await idbClear("tiles");
-    await idbClear("tileIndex");
-    cacheStats = { bytes: 0, count: 0, metaCount: 0, tileBytes: 0, tileCount: 0 };
-    resetLightboxTiles();
-    updateCacheUI();
-    toast(t("本地缓存已清除（缩略图、图片信息、EXIF、高清瓦片；当前画面保留）"), "info", 3000);
+    tileCacheEpoch++;
+    if (cacheMaintenancePromise) { try { await cacheMaintenancePromise; } catch (_) { /* ignore */ } }
+    const results = [];
+    for (const store of ["thumbs", "cacheIndex", "meta", "exif", "tiles", "tileIndex"]) {
+      results.push(await idbClear(store));
+    }
+    // Recent folder handles/names are also local residue (#139).
+    results.push(await idbClear("handles"));
+    const allOk = results.every(Boolean);
+    if (allOk) {
+      recentDirs = [];
+      renderEmptyModeUI();
+      await recountCacheStats();
+      cacheStatsLoaded = true;
+      resetLightboxTiles();
+      clearLightboxBaseImage();
+      // Reload the open image so its base texture and tile state are rebuilt
+      // from the now-empty cache, preserving the current zoom/view.
+      if (lb.open) loadLightboxImage();
+      updateCacheUI();
+      toast(t("本地缓存已清除（缩略图、图片信息、EXIF、高清瓦片；当前画面保留）"), "info", 3000);
+    } else {
+      await recountCacheStats();
+      updateCacheUI();
+      toast(t("清除缓存失败，请检查浏览器存储状态后重试"), "error", 4200);
+    }
   }
 
   function attachThumb(item, blob) {
@@ -3050,10 +3523,19 @@
         targetSide: side, created: Date.now(), lastUsed: Date.now(),
       };
       const saved = await idbPutThumb(entry);
-      if (saved) {
-        if (cacheMaintenancePromise) await cacheMaintenancePromise;
-        if (!cacheStatsLoaded) await loadThumbCacheStats();
-        else {
+      if (saved && saved.ok) {
+        if (cacheMaintenancePromise) {
+          // Maintenance snapshots the index before this write may have landed;
+          // recount after it settles instead of double-counting the delta.
+          try { await cacheMaintenancePromise; } catch (_) { /* ignore */ }
+          if (cacheStatsLoaded) await recountCacheStats();
+        } else if (!cacheStatsLoaded) {
+          await loadThumbCacheStats();
+        } else {
+          if (saved.old) {
+            cacheStats.bytes = Math.max(0, cacheStats.bytes - (Number(saved.old.bytes) || 0));
+            cacheStats.count = Math.max(0, cacheStats.count - 1);
+          }
           cacheStats.bytes += entry.bytes;
           cacheStats.count += 1;
           updateCacheUI();
@@ -3097,9 +3579,22 @@
     const hasItems = state.items.length > 0;
     ui.gridWrap.hidden = !(hasItems && view === "grid");
     ui.tableWrap.hidden = !(hasItems && view === "list");
-    if (view === "list") dropQueuedThumbs();
+    if (view === "list") {
+      dropQueuedThumbs();
+      gridRenderGen++;
+      disconnectThumbObserver();
+      if (ui.thumbGrid.firstChild) ui.thumbGrid.innerHTML = "";
+    } else if (ui.fileRows.firstChild) {
+      ui.fileRows.innerHTML = "";
+    }
     syncViewSeg();
-    if (!hasItems) { disconnectThumbObserver(); return; }
+    if (!hasItems) {
+      gridRenderGen++;
+      disconnectThumbObserver();
+      if (ui.thumbGrid.firstChild) ui.thumbGrid.innerHTML = "";
+      if (ui.fileRows.firstChild) ui.fileRows.innerHTML = "";
+      return;
+    }
     if (view === "grid") renderGrid({ animate });
     else { disconnectThumbObserver(); renderRows({ animate }); }
   }
@@ -3108,8 +3603,8 @@
     const tr = rowEl(item.id);
     if (tr) {
       ui.fileRows.classList.add("no-row-anim");
-      const idx = state.items.indexOf(item);
-      tr.outerHTML = rowHtml(item, idx < 0 ? 0 : idx);
+      const idx = Number.isInteger(item.index) && item.index >= 0 ? item.index : 0;
+      tr.outerHTML = rowHtml(item, idx);
     }
     patchCard(item);
     maybeQueueThumb(item);
@@ -3209,20 +3704,26 @@
         const fresh = newKeys.size;
         newKeys.clear();
         const ok = await idbPutMany("meta", entries);
-        if (ok && fresh && cacheStatsLoaded) {
-          cacheStats.metaCount += fresh;
-          updateCacheUI();
+        if (ok && fresh) {
+          if (cacheMaintenancePromise) {
+            try { await cacheMaintenancePromise; } catch (_) { /* ignore */ }
+            if (cacheStatsLoaded) await recountCacheStats();
+          } else if (cacheStatsLoaded) {
+            cacheStats.metaCount += fresh;
+            updateCacheUI();
+          }
         }
       },
     };
   }
 
-  async function walkDirectory(dir, dirRel, isRoot, out, subOut) {
+  async function walkDirectory(dir, dirRel, isRoot, out, subOut, subErrors) {
     const entries = [];
     try {
       for await (const [name, handle] of dir.entries()) entries.push([name, handle]);
     } catch (err) {
       if (isRoot) throw err;
+      if (subErrors) subErrors.push({ dir: dirRel.join("/"), error: friendlyError(err) });
       return;
     }
     // Reserve output slots in entry order, then fill file metadata with a small
@@ -3231,9 +3732,11 @@
     for (const [name, handle] of entries) {
       if (name.startsWith(".")) continue;
       if (handle.kind === "directory") {
+        // Never descend into our own output subfolder, even when nested under
+        // a source subdirectory (otherwise results get re-processed).
+        if (settings.outputMode === "subfolder" && subOut && name === subOut) continue;
         if (!settings.recursive) continue;
-        if (isRoot && settings.outputMode === "subfolder" && subOut && name === subOut) continue;
-        await walkDirectory(handle, [...dirRel, name], false, out, subOut);
+        await walkDirectory(handle, [...dirRel, name], false, out, subOut, subErrors);
       } else if (handle.kind === "file" && isSupportedFile(name)) {
         // Record the reserved position now: recursive directories encountered
         // later will append to out, so the slots are not necessarily contiguous.
@@ -3284,11 +3787,12 @@
     }
   }
 
-  async function inspectItem(item, session) {
+  async function inspectItem(item, session, seq) {
     if (item.status === "error") return;
     const key = item.inspectKey || (item.inspectKey = inspectCacheKey(item));
     if (key) {
       const cached = session ? session.get(key) : await idbGet("meta", key);
+      if (seq != null && seq !== state.scanSeq) return;
       if (cached && cached.meta && typeof cached.meta === "object") {
         state.inspectHits++;
         applyInspectResult(item, cached.meta);
@@ -3311,8 +3815,19 @@
       const maxBytes = Math.min(fileSize, INSPECT_MAX_BYTES);
       let limit = Math.min(fileSize, INSPECT_START_BYTES);
       for (;;) {
-        const head = await file.slice(0, limit).arrayBuffer();
-        const reply = await workerClient.request("inspect", { bytes: head }, [head]);
+        let head, reply;
+        try {
+          head = await file.slice(0, limit).arrayBuffer();
+          reply = await workerClient.request("inspect", { bytes: head }, [head]);
+        } catch (inspectErr) {
+          // Transient worker/WASM failure: retry with a bounded backoff
+          // instead of writing a poisoned "unreadable" cache entry.
+          if (inspectErr && /初始化|核心|尚未就绪|处理核心|init/i.test(String(inspectErr.message || inspectErr))) {
+            await new Promise((r) => setTimeout(r, 250));
+            if (limit < maxBytes) { limit = Math.min(maxBytes, limit * 2); continue; }
+          }
+          throw inspectErr;
+        }
         let meta = reply.meta || { ok: false, error: t("无法读取图片信息") };
         if (meta && meta.retry && limit < maxBytes) {
           const next = Math.min(maxBytes, Math.max(limit * 2, limit + 1));
@@ -3329,14 +3844,24 @@
     } catch (err) {
       resultMeta = normalizeInspectMeta({ ok: false, error: friendlyError(err) });
     }
+    if (seq != null && seq !== state.scanSeq) return;
     applyInspectResult(item, resultMeta);
-    if (session) {
+    // Only deterministic failures (decoder-reported error codes) may be
+    // cached. A transient worker crash / WASM-not-ready failure must be
+    // retried on the next scan instead of poisoning the cache for 90 days.
+    const cacheable = !!(resultMeta && (resultMeta.ok || resultMeta.errorCode));
+    if (cacheable && session) {
       await session.put(key, resultMeta, true);
-    } else {
+    } else if (cacheable) {
       const saved = await idbPut("meta", { key, meta: resultMeta, lastUsed: Date.now() }, key);
-      if (saved && cacheStatsLoaded) {
-        cacheStats.metaCount += 1;
-        updateCacheUI();
+      if (saved) {
+        if (cacheMaintenancePromise) {
+          try { await cacheMaintenancePromise; } catch (_) { /* ignore */ }
+          if (cacheStatsLoaded) await recountCacheStats();
+        } else if (cacheStatsLoaded) {
+          cacheStats.metaCount += 1;
+          updateCacheUI();
+        }
       }
     }
   }
@@ -3345,7 +3870,7 @@
     state.status = "scanning";
     state.cancelRequested = false;
     releaseThumbs();
-    state.items = [];
+    setItems([]);
     state.activeId = null;
     ui.summaryBanner.hidden = true;
     ui.summaryActions.hidden = true;
@@ -3365,7 +3890,7 @@
       name: fields.name,
       dirRel: fields.dirRel || [],
       relPath: fields.relPath || fields.name,
-      folderKey: fields.folderKey || (state.importMode ? "import" : `dir:${state.dirName || ""}`),
+      folderKey: fields.folderKey || (state.importMode ? `import:${state.importKey}` : `dir:${state.dirKey || state.dirName || ""}`),
       fileHandle: fields.fileHandle || null,
       dirHandle: fields.dirHandle || null,
       file: fields.file || null,
@@ -3393,30 +3918,56 @@
     if (!total) return;
     scanUi.cancel();
     setScanProgress(label, `0 / ${total}`, "");
-    const session = createInspectSession(state.items);
-    await session.ready;
-    if (seq !== state.scanSeq) return;
-    let cursor = 0, done = 0;
-    const runner = async () => {
-      while (cursor < total) {
-        if (seq !== state.scanSeq) return;
-        const item = state.items[cursor++];
-        await inspectItem(item, session);
-        done++;
-        if (seq !== state.scanSeq) return;
-        scanUi.schedule(seq, done, total, item, label);
+    let session = null;
+    try {
+      session = createInspectSession(state.items);
+      await session.ready;
+      if (seq !== state.scanSeq) return;
+      let cursor = 0, done = 0;
+      const runner = async () => {
+        while (cursor < total) {
+          if (seq !== state.scanSeq) return;
+          const item = state.items[cursor++];
+          await inspectItem(item, session, seq);
+          done++;
+          if (seq !== state.scanSeq) return;
+          scanUi.schedule(seq, done, total, item, label);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(INSPECT_CONCURRENCY, total) }, () => runner()));
+    } finally {
+      if (session) {
+        try { await session.flush(); } catch (_) { /* ignore */ }
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(INSPECT_CONCURRENCY, total) }, () => runner()));
-    await session.flush();
+      if (seq === state.scanSeq) scanUi.flush();
+    }
+  }
+
+  function handleInspectionFailure(seq, err) {
     if (seq !== state.scanSeq) return;
-    scanUi.flush();
+    const msg = friendlyError(err);
+    for (const it of state.items) {
+      if (it.status === "inspecting") {
+        it.status = "error";
+        it.meta = null;
+        it.selectable = false;
+        it.selected = false;
+        it.error = msg;
+      }
+    }
+    applyView({ animate: false });
+    finishScan(seq, state.items.length);
   }
 
   async function scanCurrent() {
     if (!state.dirHandle) return;
+    flushSettingsCommit();
     const seq = ++state.scanSeq;
     state.importMode = false;
+    if (!state.dirKey) {
+      const dirId = await addRecentDir(state.dirHandle);
+      state.dirKey = dirId || state.dirName || "";
+    }
     resetForScan(state.dirName || t("未命名文件夹"));
     ui.rescanBtn.hidden = false;
     ui.changeFolderBtn.hidden = false;
@@ -3428,26 +3979,31 @@
     setScanProgress(t("正在扫描文件夹…"), "—", "");
 
     const found = [];
+    const subErrors = [];
     const subOut = settings.outputMode === "subfolder" ? sanitizeSubfolder(settings.subfolder) : "";
     try {
-      await walkDirectory(state.dirHandle, [], true, found, subOut);
+      await walkDirectory(state.dirHandle, [], true, found, subOut, subErrors);
     } catch (err) {
       if (seq !== state.scanSeq) return;
       handleRootScanFailure(err);
       return;
     }
     if (seq !== state.scanSeq) return;
+    if (subErrors.length) {
+      toast(t("有 {n} 个子文件夹无法读取，已跳过", { n: subErrors.length }), "error", 4600);
+    }
 
+    const folderKey = `dir:${state.dirKey || state.dirName || ""}`;
     found.sort((a, b) => compareNames(a.sortKey, b.sortKey));
-    state.items = found.map((f, idx) => {
+    setItems(found.map((f, idx) => {
       const it = makeItem({
         name: f.name, dirRel: f.dirRel, relPath: (f.dirRel.length ? f.dirRel.join("/") + "/" : "") + f.name,
-        folderKey: `dir:${state.dirName || ""}`,
+        folderKey,
         fileHandle: f.fileHandle, dirHandle: f.dirHandle, file: f.file, size: f.size, mtime: f.mtime, preError: f.preError,
       });
       it.index = idx;
       return it;
-    });
+    }));
 
     applyView({ animate: state.items.length <= 200 });
     refreshStats();
@@ -3457,7 +4013,12 @@
       finishScan(seq, 0);
       return;
     }
-    await runInspection(seq, t("正在检测图片信息…"));
+    try {
+      await runInspection(seq, t("正在检测图片信息…"));
+    } catch (err) {
+      handleInspectionFailure(seq, err);
+      return;
+    }
     if (seq !== state.scanSeq) return;
     finishScan(seq, total);
   }
@@ -3466,6 +4027,7 @@
     const files = Array.from(fileList || []).filter((file) => file && isSupportedFile(file.name || ""));
     ui.fileInput.value = "";
     if (isBusy()) return;
+    flushSettingsCommit();
     if (!files.length) {
       toast(t("没有找到支持的图片（JPG / PNG / WebP / BMP / GIF / TIFF）"), "error", 3600);
       return;
@@ -3474,6 +4036,9 @@
     state.importMode = true;
     state.dirHandle = null;
     state.dirName = t("导入的图片");
+    // Each import batch gets a unique cache identity so a rebuilt FileList with
+    // the same names/sizes/mtimes does not collide with an earlier batch.
+    state.importKey = `imp:${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`;
     requestPersistentStorage();
     resetForScan(state.dirName);
     ui.rescanBtn.hidden = true;
@@ -3484,16 +4049,22 @@
     refreshStats();
     setScanProgress(t("正在读取导入的文件…"), `0 / ${files.length}`, "");
 
+    const importFolderKey = `import:${state.importKey}`;
     const sorted = files.slice().sort((a, b) => compareNames(a.name, b.name));
-    state.items = sorted.map((file, idx) => {
-      const it = makeItem({ name: file.name, dirRel: [], relPath: file.name, folderKey: "import", file, size: file.size || 0, mtime: file.lastModified || 0 });
+    setItems(sorted.map((file, idx) => {
+      const it = makeItem({ name: file.name, dirRel: [], relPath: file.name, folderKey: importFolderKey, file, size: file.size || 0, mtime: file.lastModified || 0 });
       it.index = idx;
       return it;
-    });
+    }));
     applyView({ animate: state.items.length <= 200 });
     refreshStats();
     const total = state.items.length;
-    await runInspection(seq, t("正在检测图片信息…"));
+    try {
+      await runInspection(seq, t("正在检测图片信息…"));
+    } catch (err) {
+      handleInspectionFailure(seq, err);
+      return;
+    }
     if (seq !== state.scanSeq) return;
     finishScan(seq, total);
   }
@@ -3501,7 +4072,7 @@
   function handleRootScanFailure(err) {
     state.dirHandle = null;
     state.dirName = "";
-    state.items = [];
+    setItems([]);
     state.activeId = null;
     state.status = "empty";
     hideProgress();
@@ -3549,7 +4120,10 @@
     state.dirName = handle.name || t("未命名文件夹");
     state.importMode = false;
     closeSheet();
-    await addRecentDir(handle);
+    // Stable per-folder identity (not just the basename) keeps two same-named
+    // folders at different paths from sharing thumbnail/meta/tile caches.
+    const dirId = await addRecentDir(handle);
+    state.dirKey = dirId || state.dirName || "";
     requestPersistentStorage();
     await scanCurrent();
   }
@@ -3629,7 +4203,10 @@
     ui.progressCount.textContent = countText || "—";
     ui.progressFile.textContent = file || "—";
     ui.progressFill.style.width = "";
-    ui.cancelBtnMain.hidden = true;
+    ui.progressPanel.removeAttribute("aria-valuenow");
+    const canCancel = state.status === "scanning";
+    ui.cancelBtnMain.hidden = !canCancel;
+    ui.cancelBtnMain.disabled = state.cancelRequested;
   }
 
   function setRunProgress(label, countText, file, pct) {
@@ -3639,6 +4216,7 @@
     ui.progressCount.textContent = countText;
     ui.progressFile.textContent = file || "—";
     ui.progressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    ui.progressPanel.setAttribute("aria-valuenow", String(Math.round(Math.max(0, Math.min(100, pct)))));
     ui.cancelBtnMain.hidden = false;
     ui.cancelBtnMain.disabled = state.cancelRequested;
   }
@@ -3646,19 +4224,27 @@
   function hideProgress() {
     ui.progressPanel.hidden = true;
     ui.progressPanel.classList.remove("is-indeterminate");
+    ui.progressPanel.setAttribute("aria-valuenow", "0");
     ui.progressFill.style.width = "0%";
     ui.cancelBtnMain.hidden = true;
   }
 
   // ------------------------------------------------------------- preview
-  function clearPreview() {
-    previewToken++;
-    if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
-    if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
-    ui.previewImg.hidden = true;
+  function releasePreviewUrl() {
+    if (previewUrl) {
+      try { URL.revokeObjectURL(previewUrl); } catch (_) { /* ignore */ }
+      previewUrl = null;
+    }
     ui.previewImg.onload = null;
     ui.previewImg.onerror = null;
     ui.previewImg.removeAttribute("src");
+  }
+
+  function clearPreview() {
+    previewToken++;
+    if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
+    releasePreviewUrl();
+    ui.previewImg.hidden = true;
     ui.previewFrame.classList.remove("is-loading");
     ui.previewInfo.hidden = true;
     ui.pvStamp.hidden = true;
@@ -3758,6 +4344,7 @@
   }
 
   function showPreviewPlaceholder(text) {
+    releasePreviewUrl();
     ui.previewImg.hidden = true;
     ui.previewEmpty.hidden = false;
     ui.previewEmptyText.textContent = text;
@@ -3773,6 +4360,7 @@
 
     if (!item) {
       ui.previewFrame.classList.remove("is-loading");
+      releasePreviewUrl();
       ui.previewEmpty.hidden = false;
       ui.previewEmptyText.innerHTML = DEFAULT_PREVIEW_HTML;
       ui.previewImg.hidden = true;
@@ -4042,7 +4630,19 @@
         if (!data.ok) throw new Error(data.error || t("EXIF 解析失败"));
       }
       item.exif = { state: "done", data };
-      idbPut("exif", { key, data, lastUsed: Date.now() }, key);
+      let exifBytes = 0;
+      try { exifBytes = JSON.stringify(data).length; } catch (_) { exifBytes = 0; }
+      const saved = await idbPut("exif", { key, data, bytes: exifBytes, lastUsed: Date.now() }, key);
+      if (saved) {
+        if (cacheMaintenancePromise) {
+          try { await cacheMaintenancePromise; } catch (_) { /* ignore */ }
+          if (cacheStatsLoaded) await recountCacheStats();
+        } else if (cacheStatsLoaded) {
+          cacheStats.exifCount += 1;
+          cacheStats.exifBytes += exifBytes;
+          updateCacheUI();
+        }
+      }
     } catch (err) {
       item.exif = { state: "error", error: friendlyError(err) };
     }
@@ -4060,7 +4660,43 @@
       : Date.now();
   }
 
+  function cancelScan() {
+    if (state.status !== "scanning") return;
+    state.cancelRequested = true;
+    state.scanSeq++;
+    scanUi.cancel();
+    const hadItems = state.items.length > 0;
+    for (const it of state.items) {
+      if (it.status === "inspecting") {
+        it.status = "error";
+        it.meta = null;
+        it.selectable = false;
+        it.selected = false;
+        it.error = t("扫描已取消");
+      }
+    }
+    state.status = "ready";
+    hideProgress();
+    if (hadItems) {
+      applyView({ animate: false });
+    } else {
+      ui.gridWrap.hidden = true;
+      ui.tableWrap.hidden = true;
+      ui.emptyState.hidden = false;
+      gridRenderGen++;
+      disconnectThumbObserver();
+      if (ui.thumbGrid.firstChild) ui.thumbGrid.innerHTML = "";
+      if (ui.fileRows.firstChild) ui.fileRows.innerHTML = "";
+    }
+    renderEmptyModeUI();
+    renderSettings();
+    refreshStats();
+    renderPreviewNow();
+    toast(t("扫描已取消"), "info", 2400);
+  }
+
   function requestCancel() {
+    if (state.status === "scanning") { cancelScan(); return; }
     if (state.status !== "processing" || state.cancelRequested) return;
     state.cancelRequested = true;
     ui.progressLabel.textContent = t("正在停止（当前图片完成后停止）…");
@@ -4096,6 +4732,7 @@
 
   async function startProcessing() {
     if (isBusy()) return;
+    flushSettingsCommit();
     const importMode = !!state.importMode;
     if (!importMode && !state.dirHandle) return;
     const validation = validateSettings();
@@ -4134,21 +4771,31 @@
 
     state.status = "processing";
     state.cancelRequested = false;
+    preparedShare = null;
+    lastSummary = null;
     ui.summaryBanner.hidden = true;
-    for (const it of targets) {
-      it.status = "idle";
-      it.error = null;
-      it.result = null;
-      it.resultBlob = null;
-      it.engineHintText = "";
+    const resetItems = [];
+    for (const it of state.items) {
+      const isTarget = it.selectable && it.selected;
+      // Unticked items from an earlier run must lose their stale results too;
+      // otherwise the summary/export helpers would mix old outputs into the
+      // current run.
+      if (isTarget || it.status === "done" || it.status === "failed" || it.status === "working") {
+        it.status = "idle";
+        it.error = null;
+        it.result = null;
+        it.resultBlob = null;
+        it.engineHintText = "";
+        resetItems.push(it);
+      }
     }
     renderSettings();
     // Patch the existing cards/rows instead of rebuilding the whole wall just
     // to reset a few status badges.
     if (settings.view === "list") {
-      for (const it of targets) updateRow(it);
+      for (const it of resetItems) updateRow(it);
     } else {
-      for (const it of targets) patchCard(it);
+      for (const it of resetItems) patchCard(it);
     }
     setRunProgress(importMode ? t("准备处理…") : t("准备写入…"), `0 / ${targets.length}`, targets[0].name, 0);
 
@@ -4220,7 +4867,6 @@
         const idx = nextIdx++;
         if (idx >= total) return;
         const item = targets[idx];
-        started.add(idx);
         let acquired = false;
         let px = 0;
         let outcome = null;
@@ -4237,6 +4883,10 @@
           if (state.cancelRequested) return;
           inflightPixels += px;
           acquired = true;
+          // Only claim the slot once the pixel budget is actually held. If
+          // cancellation happens while waiting, the main loop must be free to
+          // break instead of waiting forever for an outcome nobody will write.
+          started.add(idx);
           const outFmt = resolveOutFormat(meta.format, runSettings.format);
           const useNative = canUseNative(item, outFmt, runSettings);
           item.status = "working";
@@ -4318,6 +4968,9 @@
       }
       if (cancelled) break;
       const outcome = outcomes[i];
+      // Release the raw result buffer as soon as this item is committed so a
+      // large batch does not pin every output ArrayBuffer until the end.
+      outcomes[i] = null;
       if (outcome.ok) {
         try {
           const ext = formatExt(outcome.meta.format_out);
@@ -4326,6 +4979,7 @@
             const outName = uniqueNameInBatch(base, ext);
             const blob = new Blob([outcome.bytes], { type: MIME_OUT[outcome.meta.format_out] || "application/octet-stream" });
             item.resultBlob = blob;
+            bumpResultEpoch(item);
             item.result = {
               name: outName,
               dirRel: [],
@@ -4346,6 +5000,7 @@
               try { await writable.abort(); } catch (_) { /* ignore */ }
               throw writeErr;
             }
+            bumpResultEpoch(item);
             item.result = {
               name: outName,
               dirRel: subMode ? [...item.dirRel] : [],
@@ -4390,10 +5045,14 @@
       fatalRunError = err;
       state.cancelRequested = true;
       cancelled = true;
+      // Wake pixel waiters BEFORE joining workers: a worker parked on
+      // pixelWaiters would otherwise keep Promise.all pending forever.
+      wakePixels();
       wake();
     }
     if (fatalRunError) {
       await Promise.all(workers).catch(() => { /* ignore secondary errors */ });
+      outcomes.fill(null);
       for (const it of targets) {
         if (it.status === "working" && !it.result) {
           it.status = "failed";
@@ -4415,6 +5074,7 @@
     }
     if (state.cancelRequested && processed < total) cancelled = true;
     await Promise.all(workers).catch(() => { /* workers only reject on unexpected errors */ });
+    outcomes.fill(null);
     wakeRun = null;
     wakePixelsGlobal = null;
     wakePixels();
@@ -4489,18 +5149,60 @@
 
   // Minimal store-only ZIP writer (UTF-8 names); images are already compressed,
   // so skipping deflate keeps this dependency-free and fast.
-  async function buildZipBlob(items) {
+  function crc32Update(crc, u8) {
+    let c = crc ^ 0xffffffff;
+    for (let i = 0; i < u8.length; i++) c = ZIP_CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  async function blobCrc32(blob, onProgress, signal) {
+    const CHUNK = 4 * 1024 * 1024;
+    let crc = 0;
+    let done = 0;
+    const total = blob.size || 0;
+    while (done < total) {
+      if (signal && signal.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
+      const end = Math.min(total, done + CHUNK);
+      const buf = new Uint8Array(await blob.slice(done, end).arrayBuffer());
+      crc = crc32Update(crc, buf);
+      done = end;
+      if (onProgress) onProgress(done, total);
+    }
+    return crc;
+  }
+
+  function setU64(view, offset, value) {
+    if (typeof view.setBigUint64 === "function") view.setBigUint64(offset, BigInt(Math.max(0, Math.floor(value))), true);
+    else { const hi = Math.floor(value / 0x100000000); view.setUint32(offset, value >>> 0, true); view.setUint32(offset + 4, hi >>> 0, true); }
+  }
+
+  async function buildZipBlob(items, opts = {}) {
+    const { onProgress, signal } = opts;
     const enc = new TextEncoder();
     const stamp = zipDosStamp(new Date());
     const entries = [];
     const parts = [];
     const used = new Set();
+    // Snapshot every entry synchronously before the first await: callers may
+    // otherwise mutate/clear item.result while blobs are being read.
+    const snapshot = [];
+    for (const item of items || []) {
+      if (!item || !item.result || !item.result.blob) continue;
+      snapshot.push({
+        name: String(item.result.name || ""),
+        dirRel: Array.isArray(item.result.dirRel) ? [...item.result.dirRel] : [],
+        blob: item.result.blob,
+      });
+    }
+    const totalBytes = snapshot.reduce((n, e) => n + (e.blob.size || 0), 0);
+    let hashedBytes = 0;
     let off = 0;
+    const ZIP64_LIMIT = 0xFFFFFFFF;
     // Assemble from Blob parts instead of one contiguous Uint8Array: a 500 MB
     // export no longer needs a second 500 MB allocation for the final buffer.
-    for (const item of items) {
-      if (!item || !item.result || !item.result.blob) continue;
-      const base = (item.result.dirRel && item.result.dirRel.length ? item.result.dirRel.join("/") + "/" : "") + item.result.name;
+    for (const entry of snapshot) {
+      if (signal && signal.aborted) { const e = new Error("Aborted"); e.name = "AbortError"; throw e; }
+      const base = (entry.dirRel.length ? entry.dirRel.join("/") + "/" : "") + entry.name;
       let name = base;
       let n = 1;
       while (used.has(name.toLowerCase())) {
@@ -4510,59 +5212,114 @@
       }
       used.add(name.toLowerCase());
       const nameBytes = enc.encode(name);
-      const data = new Uint8Array(await item.result.blob.arrayBuffer());
-      const size = data.length;
-      const crc = crc32(data);
+      const size = entry.blob.size || 0;
+      // CRC is computed incrementally in chunks so a huge file never needs a
+      // full arrayBuffer() copy in memory.
+      const crc = await blobCrc32(entry.blob, (d) => {
+        if (onProgress) onProgress(hashedBytes + d, totalBytes);
+      }, signal);
+      hashedBytes += size;
+      const needZip64Size = size >= ZIP64_LIMIT;
+      const extraLocal = needZip64Size ? (() => {
+        const ex = new Uint8Array(20);
+        const ev = new DataView(ex.buffer);
+        ev.setUint16(0, 0x0001, true);
+        ev.setUint16(2, 16, true);
+        setU64(ev, 4, size);
+        setU64(ev, 12, size);
+        return ex;
+      })() : null;
       const local = new Uint8Array(30);
       const lv = new DataView(local.buffer);
       lv.setUint32(0, 0x04034b50, true);
-      lv.setUint16(4, 20, true);
+      lv.setUint16(4, needZip64Size ? 45 : 20, true);
       lv.setUint16(6, 0x0800, true);
       lv.setUint16(8, 0, true);
       lv.setUint16(10, stamp.time, true);
       lv.setUint16(12, stamp.date, true);
       lv.setUint32(14, crc, true);
-      lv.setUint32(18, size, true);
-      lv.setUint32(22, size, true);
+      lv.setUint32(18, needZip64Size ? 0xFFFFFFFF : size, true);
+      lv.setUint32(22, needZip64Size ? 0xFFFFFFFF : size, true);
       lv.setUint16(26, nameBytes.length, true);
-      lv.setUint16(28, 0, true);
-      parts.push(local, nameBytes, item.result.blob);
+      lv.setUint16(28, extraLocal ? extraLocal.length : 0, true);
+      parts.push(local, nameBytes);
+      if (extraLocal) parts.push(extraLocal);
+      parts.push(entry.blob);
       entries.push({ nameBytes, size, crc, offset: off });
-      off += 30 + nameBytes.length + size;
+      off += 30 + nameBytes.length + (extraLocal ? extraLocal.length : 0) + size;
     }
     const centralStart = off;
     for (const e of entries) {
-      const central = new Uint8Array(46);
+      const needSize64 = e.size >= ZIP64_LIMIT;
+      const needOffset64 = e.offset >= ZIP64_LIMIT;
+      let extraLen = 0;
+      if (needSize64 || needOffset64) {
+        extraLen = 4 + (needSize64 ? 16 : 0) + (needOffset64 ? 8 : 0);
+      }
+      const central = new Uint8Array(46 + extraLen);
       const cv = new DataView(central.buffer);
       cv.setUint32(0, 0x02014b50, true);
-      cv.setUint16(4, 20, true);
-      cv.setUint16(6, 20, true);
+      cv.setUint16(4, (needSize64 || needOffset64) ? 45 : 20, true);
+      cv.setUint16(6, (needSize64 || needOffset64) ? 45 : 20, true);
       cv.setUint16(8, 0x0800, true);
       cv.setUint16(10, 0, true);
       cv.setUint16(12, stamp.time, true);
       cv.setUint16(14, stamp.date, true);
       cv.setUint32(16, e.crc, true);
-      cv.setUint32(20, e.size, true);
-      cv.setUint32(24, e.size, true);
+      cv.setUint32(20, needSize64 ? 0xFFFFFFFF : e.size, true);
+      cv.setUint32(24, needSize64 ? 0xFFFFFFFF : e.size, true);
       cv.setUint16(28, e.nameBytes.length, true);
-      cv.setUint16(30, 0, true);
+      cv.setUint16(30, extraLen, true);
       cv.setUint16(32, 0, true);
       cv.setUint16(34, 0, true);
       cv.setUint16(36, 0, true);
       cv.setUint32(38, 0, true);
-      cv.setUint32(42, e.offset, true);
+      cv.setUint32(42, needOffset64 ? 0xFFFFFFFF : e.offset, true);
+      if (extraLen) {
+        let p = 46;
+        cv.setUint16(p, 0x0001, true);
+        cv.setUint16(p + 2, extraLen - 4, true);
+        p += 4;
+        if (needSize64) { setU64(cv, p, e.size); p += 8; setU64(cv, p, e.size); p += 8; }
+        if (needOffset64) { setU64(cv, p, e.offset); p += 8; }
+      }
       parts.push(central, e.nameBytes);
-      off += 46 + e.nameBytes.length;
+      off += central.length + e.nameBytes.length;
+    }
+    const centralSize = off - centralStart;
+    const needZip64End = entries.length >= 0xFFFF || centralStart >= ZIP64_LIMIT || centralSize >= ZIP64_LIMIT;
+    if (needZip64End) {
+      const z64 = new Uint8Array(56);
+      const zv = new DataView(z64.buffer);
+      zv.setUint32(0, 0x06064b50, true);
+      setU64(zv, 4, 44);
+      zv.setUint16(12, 45, true);
+      zv.setUint16(14, 45, true);
+      zv.setUint32(16, 0, true);
+      zv.setUint32(20, 0, true);
+      setU64(zv, 24, entries.length);
+      setU64(zv, 32, entries.length);
+      setU64(zv, 40, centralSize);
+      setU64(zv, 48, centralStart);
+      parts.push(z64);
+      const loc = new Uint8Array(20);
+      const lv = new DataView(loc.buffer);
+      lv.setUint32(0, 0x07064b50, true);
+      lv.setUint32(4, 0, true);
+      setU64(lv, 8, off);
+      lv.setUint32(16, 1, true);
+      parts.push(loc);
+      off += 76;
     }
     const end = new Uint8Array(22);
     const ev = new DataView(end.buffer);
     ev.setUint32(0, 0x06054b50, true);
     ev.setUint16(4, 0, true);
     ev.setUint16(6, 0, true);
-    ev.setUint16(8, entries.length, true);
-    ev.setUint16(10, entries.length, true);
-    ev.setUint32(12, off - centralStart, true);
-    ev.setUint32(16, centralStart, true);
+    ev.setUint16(8, needZip64End ? 0xFFFF : entries.length, true);
+    ev.setUint16(10, needZip64End ? 0xFFFF : entries.length, true);
+    ev.setUint32(12, needZip64End ? 0xFFFFFFFF : centralSize, true);
+    ev.setUint32(16, needZip64End ? 0xFFFFFFFF : centralStart, true);
     ev.setUint16(20, 0, true);
     parts.push(end);
     return new Blob(parts, { type: "application/zip" });
@@ -4587,31 +5344,58 @@
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }, 30000);
   }
 
-  let zipBusy = false;
+  function canShareZipFiles() {
+    if (typeof navigator === "undefined" || typeof navigator.share !== "function" || typeof File !== "function") return false;
+    if (typeof navigator.canShare !== "function") return true;
+    try {
+      const probe = new File([new Blob(["zip"], { type: "application/zip" })], "imgresizer.zip", { type: "application/zip" });
+      return navigator.canShare({ files: [probe] });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function shareSignature(done) {
+    return done.map((i) => `${i.id}|${i.result ? i.result.name : ""}|${i.result ? Number(i.result.sizeOut) || 0 : 0}`).join("\n");
+  }
 
   function updateSummaryActions() {
     const n = exportableDoneCount();
     if (ui.exportZipBtn) {
       ui.exportZipBtn.disabled = zipBusy || !n;
-      ui.exportZipBtn.textContent = zipBusy ? t("打包中…") : t("下载 ZIP");
+      ui.exportZipBtn.textContent = zipBusy ? t("打包中… {pct}%", { pct: zipProgress }) : t("下载 ZIP");
     }
     if (ui.shareZipBtn) ui.shareZipBtn.disabled = zipBusy || !n;
+    syncExportEntry();
   }
 
   async function exportZip() {
     if (zipBusy) return;
     const done = state.items.filter((i) => i.status === "done" && i.result && i.result.blob);
     if (!done.length) { toast(t("还没有可导出的处理结果"), "error", 2800); return; }
+    flushSettingsCommit();
     zipBusy = true;
+    zipProgress = 0;
+    zipAbort = typeof AbortController === "function" ? new AbortController() : null;
+    renderSettings();
     updateSummaryActions();
     try {
-      const blob = await buildZipBlob(done);
+      const blob = await buildZipBlob(done, {
+        signal: zipAbort ? zipAbort.signal : undefined,
+        onProgress: (doneBytes, totalBytes) => {
+          zipProgress = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0;
+          updateSummaryActions();
+        },
+      });
       triggerDownload(blob, zipFileName());
       toast(t("已导出 ZIP：{n} 张图片", { n: done.length }), "success", 3200);
     } catch (err) {
-      toast(t("导出失败：{err}", { err: friendlyError(err) }), "error", 4200);
+      if (!err || err.name !== "AbortError") toast(t("导出失败：{err}", { err: friendlyError(err) }), "error", 4200);
     } finally {
       zipBusy = false;
+      zipAbort = null;
+      zipProgress = 0;
+      renderSettings();
       updateSummaryActions();
     }
   }
@@ -4620,25 +5404,54 @@
     if (zipBusy) return;
     const done = state.items.filter((i) => i.status === "done" && i.result && i.result.blob);
     if (!done.length) { toast(t("还没有可导出的处理结果"), "error", 2800); return; }
-    if (typeof navigator.share !== "function" || typeof File !== "function") {
-      toast(t("当前环境不支持文件分享，请改用「下载 ZIP」"), "info", 3600);
+    // Probe share support with a tiny placeholder before packing anything, so
+    // unsupported environments bail out immediately without building a ZIP.
+    if (!canShareZipFiles()) {
+      toast(t("当前环境不支持分享 ZIP 文件，请改用「下载 ZIP」"), "info", 3600);
       return;
     }
+    flushSettingsCommit();
+    const sig = shareSignature(done);
+    let file = preparedShare && preparedShare.sig === sig ? preparedShare.file : null;
     zipBusy = true;
+    zipProgress = 0;
+    zipAbort = typeof AbortController === "function" ? new AbortController() : null;
+    renderSettings();
     updateSummaryActions();
     try {
-      const blob = await buildZipBlob(done);
-      const file = new File([blob], zipFileName(), { type: "application/zip" });
-      if (typeof navigator.canShare === "function" && !navigator.canShare({ files: [file] })) {
-        toast(t("当前环境不支持分享 ZIP 文件，请改用「下载 ZIP」"), "info", 3600);
-        return;
+      if (!file) {
+        const blob = await buildZipBlob(done, {
+          signal: zipAbort ? zipAbort.signal : undefined,
+          onProgress: (doneBytes, totalBytes) => {
+            zipProgress = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0;
+            updateSummaryActions();
+          },
+        });
+        file = new File([blob], zipFileName(), { type: "application/zip" });
+        preparedShare = { sig, file };
+        if (typeof navigator.canShare === "function" && !navigator.canShare({ files: [file] })) {
+          preparedShare = null;
+          toast(t("当前环境不支持分享 ZIP 文件，请改用「下载 ZIP」"), "info", 3600);
+          return;
+        }
       }
       await navigator.share({ files: [file], title: t("ImgResizer 导出") });
-      toast(t("已调起系统分享"), "success", 2600);
+      toast(t("已通过系统分享导出"), "success", 2600);
     } catch (err) {
-      if (!err || err.name !== "AbortError") toast(t("分享失败：{err}", { err: friendlyError(err) }), "error", 4200);
+      if (!err || err.name !== "AbortError") {
+        if (err && err.name === "NotAllowedError" && preparedShare && preparedShare.sig === sig) {
+          // The ZIP is cached now; a second click shares it synchronously
+          // while the user gesture is still fresh.
+          toast(t("系统要求重新点击分享，请再次点击「分享」"), "info", 4200);
+        } else {
+          toast(t("分享失败：{err}", { err: friendlyError(err) }), "error", 4200);
+        }
+      }
     } finally {
       zipBusy = false;
+      zipAbort = null;
+      zipProgress = 0;
+      renderSettings();
       updateSummaryActions();
     }
   }
@@ -4796,10 +5609,11 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     }
 
     function evict(keepKey) {
+      const protectedKeys = new Set([keepKey, activeKey, pinnedKey, ...lastFrameKeys].filter(Boolean));
       while (cacheBytes > CACHE_BUDGET && cache.size > 1) {
         let oldest = null;
         for (const e of cache.values()) {
-          if (e.key === keepKey || e.key === activeKey || e.key === pinnedKey) continue;
+          if (protectedKeys.has(e.key)) continue;
           if (!oldest || e.lastUsed < oldest.lastUsed) oldest = e;
         }
         if (!oldest) break;
@@ -4824,6 +5638,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         cache.delete(key);
       }
       let texture;
+      let bindGroup;
       try {
         texture = device.createTexture({
           size: [w, h, 1],
@@ -4831,20 +5646,22 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
         device.queue.copyExternalImageToTexture({ source }, { texture }, [w, h]);
-      } catch (_) {
-        if (texture) { try { texture.destroy(); } catch (_2) { /* ignore */ } }
-        return null;
-      }
-      const entry = {
-        key, texture, w, h, bytes: w * h * 4, lastUsed: Date.now(),
-        bindGroup: device.createBindGroup({
+        // Build the bind group inside the guarded block too: a failure here
+        // must destroy the texture instead of leaking it.
+        bindGroup = device.createBindGroup({
           layout: bindLayout,
           entries: [
             { binding: 0, resource: { buffer: uniformBuffer, size: 32 } },
             { binding: 1, resource: sampler },
             { binding: 2, resource: texture.createView() },
           ],
-        }),
+        });
+      } catch (_) {
+        if (texture) { try { texture.destroy(); } catch (_2) { /* ignore */ } }
+        return null;
+      }
+      const entry = {
+        key, texture, w, h, bytes: w * h * 4, lastUsed: Date.now(), bindGroup,
       };
       cache.set(key, entry);
       cacheBytes += entry.bytes;
@@ -4867,10 +5684,19 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       } catch (_) { /* device lost is handled by the lost handler */ }
     }
 
+    // Keys of every layer drawn in the most recent frame. Eviction protects
+    // all of them (not just the last one) so visible tiles never thrash.
+    let lastFrameKeys = [];
+
     function renderLayers(layers) {
       if (!enabled || !context) return;
-      if (!layers || !layers.length) { blank(); return; }
+      if (!layers || !layers.length) { lastFrameKeys = []; blank(); return; }
       const count = Math.min(layers.length, MAX_LAYERS);
+      lastFrameKeys = [];
+      for (let i = 0; i < count; i++) {
+        const e = layers[i] && layers[i].entry;
+        if (e && e.key) lastFrameKeys.push(e.key);
+      }
       const params = new Float32Array(count * 64);
       for (let i = 0; i < count; i++) {
         const l = layers[i];
@@ -4958,9 +5784,21 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (src === "out") {
       const r = item.result || {};
       const rm = r.meta || {};
-      return `out|${cacheFolderKey(item)}|${r.name || item.relPath || item.name || ""}|${r.sizeOut || 0}|${rm.width_out || 0}x${rm.height_out || 0}`;
+      // Output files are fully identified by their bytes; include a per-result
+      // nonce so two runs with identical output dimensions still differ.
+      const rev = item.resultRev || r.rev || 0;
+      return `out|${cacheFolderKey(item)}|${r.name || item.relPath || item.name || ""}|${r.sizeOut || 0}|${rm.width_out || 0}x${rm.height_out || 0}|${rev}`;
     }
     return `src|${cacheFolderKey(item)}|${item.relPath || item.name || ""}|${item.size || 0}|${itemMtime(item)}`;
+  }
+
+  // Result generation counter: bump on every new processing outcome for an
+  // item, so lightbox textures/keys derived from the old output can never be
+  // reused after a re-run.
+  let resultEpoch = 0;
+  function bumpResultEpoch(item) {
+    resultEpoch++;
+    if (item) item.resultRev = resultEpoch;
   }
 
   function clearLightboxBaseImage() {
@@ -4972,6 +5810,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   }
 
   function resetLightboxTiles() {
+    lbTiles.writeEpoch = (lbTiles.writeEpoch || 0) + 1;
     const oldEpoch = lbTiles.epoch;
     if (oldEpoch > 0) {
       try { thumbPool.cancelByTag(`tiles|${oldEpoch}|`); } catch (_) { /* ignore */ }
@@ -4997,7 +5836,10 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     lbTiles.visibleLoading = false;
     if (ui.lbTileLoading) ui.lbTileLoading.hidden = true;
     lbTiles.pending.clear();
+    // Keep transient upload failures (uploadRetries) separate from missing.
+    // missing holds only permanent absences; upload retries aren't in missing.
     lbTiles.missing.clear();
+    lbTiles.uploadRetries.clear();
     lbTiles.arrived.clear();
     lbTiles.tiffBands = false;
     lbTiles.bandNeedsSessionMeta = false;
@@ -5014,6 +5856,35 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     lbTiles.bandOpeningEpoch = 0;
     if (lbTiles.warmTimer) { clearTimeout(lbTiles.warmTimer); lbTiles.warmTimer = 0; }
     try { tileWorker.close(); } catch (_) { /* ignore */ }
+  }
+
+  // clearThumbCache() calls resetLightboxTiles() even while the lightbox is
+  // open. Restore the tile source state for the current image so HD tiles are
+  // rescheduled and rebuilt instead of vanishing until the image is reopened.
+  function rescheduleLightboxAfterCacheClear() {
+    if (!lb.open) return;
+    const item = lightboxItem();
+    if (!item || !lb.tileMode || lb.baseFull) return;
+    const src = lb.src === "out" ? "out" : "orig";
+    const sourceKey = tileSourceKey(item, src);
+    lbTiles.sourceKey = sourceKey;
+    lbTiles.meta = null;
+    lbTiles.failed = false;
+    lbTiles.metaLoading = false;
+    lbTiles.building = false;
+    lbTiles.visibleLoading = false;
+    const bandFmt = item.meta && item.meta.format;
+    lbTiles.tiffBands = !!(src === "orig" && (bandFmt === "tiff" || bandFmt === "jpeg"));
+    lbTiles.bandNeedsSessionMeta = !!(lbTiles.tiffBands && bandFmt === "jpeg");
+    if (lbTiles.bandNeedsSessionMeta) {
+      const openEpoch = lbTiles.epoch;
+      ensureTiffTileOpen(openEpoch, sourceKey).catch(() => {
+        if (openEpoch !== lbTiles.epoch) return;
+        lbTiles.failed = true;
+        updateLightboxTileLoadingUI();
+      });
+    }
+    scheduleLightboxTileUpdate(0);
   }
 
   function setLightboxBaseLoading(loading) {
@@ -5065,6 +5936,9 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     for (let ty = range.y0; ty <= range.y1; ty++) {
       for (let tx = range.x0; tx <= range.x1; tx++) {
         const key = `${lbTiles.sourceKey}|${tx}_${ty}`;
+        // A band row that failed is skipped forever; it must not keep the
+        // "loading tiles" spinner running permanently.
+        if (lbTiles.bandFailedRows.has(ty)) continue;
         if (lbTiles.missing.has(key)) continue;
         if (!lightboxTileInMemory(tx, ty)) return false;
       }
@@ -5110,8 +5984,12 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
 
   function getLightbox2dContext() {
     if (lbTiles.canvasCtx) return lbTiles.canvasCtx;
+    // #lbCanvas is permanently locked to WebGPU once initialized. The 2D
+    // tile renderer therefore owns a dedicated canvas from the start.
+    const canvas = ui.lb2dCanvas;
+    if (!canvas) return null;
     try {
-      const ctx = ui.lbCanvas.getContext("2d");
+      const ctx = canvas.getContext("2d");
       if (!ctx) return null;
       lbTiles.canvasCtx = ctx;
       return ctx;
@@ -5264,8 +6142,9 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     const dpr = Math.max(1, Math.min(2, Number(window.devicePixelRatio) || 1));
     const cw = Math.max(1, Math.round(g.vw * dpr));
     const ch = Math.max(1, Math.round(g.vh * dpr));
-    if (ui.lbCanvas.width !== cw) ui.lbCanvas.width = cw;
-    if (ui.lbCanvas.height !== ch) ui.lbCanvas.height = ch;
+    const canvas = ui.lb2dCanvas;
+    if (canvas.width !== cw) canvas.width = cw;
+    if (canvas.height !== ch) canvas.height = ch;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, g.vw, g.vh);
     const s = lb.scale || 1;
@@ -5309,8 +6188,8 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       }
     }
     ctx.globalAlpha = 1;
-    ui.lbCanvas.hidden = false;
-    ui.lbCanvas.classList.add("is-visible");
+    canvas.hidden = false;
+    canvas.classList.add("is-visible");
     return true;
   }
 
@@ -5321,10 +6200,26 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   }
 
   function trimCanvasTileMemory() {
+    // Never evict tiles currently visible in the viewport; they would be
+    // re-read immediately and cause visible flicker under tight budgets.
+    const visible = new Set();
+    try {
+      const meta = lbTiles.meta;
+      if (meta && meta.cols && meta.rows) {
+        const g = lbViewGeometry();
+        const range = lightboxTileGridRange(meta, lb.scale || 1, lb.x || 0, lb.y || 0, g);
+        if (range) {
+          for (let ty = range.y0; ty <= range.y1; ty++) {
+            for (let tx = range.x0; tx <= range.x1; tx++) visible.add(`${lbTiles.sourceKey}|${tx}_${ty}`);
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
     while (lbTiles.canvasBytes > CANVAS_TILE_BUDGET && lbTiles.canvasBitmaps.size > 1) {
       let oldestKey = null;
       let oldest = null;
       for (const [key, rec] of lbTiles.canvasBitmaps) {
+        if (visible.has(key)) continue;
         if (!oldest || rec.lastUsed < oldest.lastUsed) { oldest = rec; oldestKey = key; }
       }
       if (!oldestKey) break;
@@ -5379,7 +6274,13 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         try {
           if (task.epoch === lbTiles.epoch) {
             const ok = commitLightboxTile(task);
-            if (!ok) lbTiles.missing.add(task.key);
+            if (!ok) {
+              // Upload/commit failed transiently: retry a limited number of
+              // times instead of permanently blacklisting the tile.
+              const tries = (lbTiles.uploadRetries.get(task.key) || 0) + 1;
+              if (tries >= 4) lbTiles.missing.add(task.key);
+              else lbTiles.uploadRetries.set(task.key, tries);
+            }
           }
         } finally {
           lbTiles.pending.delete(task.key);
@@ -5409,7 +6310,16 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
           else lbTiles.missing.add(key);
           return;
         }
-        bmp = await createImageBitmap(rec.blob);
+        try {
+          bmp = await createImageBitmap(rec.blob);
+        } catch (_decodeErr) {
+          // Corrupt cached blob: drop it so a rebuild can regenerate this tile
+          // instead of marking it permanently missing.
+          const badKey = tileCachePrefix(sourceKey) + `t|${tx}_${ty}`;
+          idbBatchDelete(["tiles", "tileIndex"], [badKey]).catch(() => {});
+          if (epoch === lbTiles.epoch) lbTiles.failed = false;
+          throw _decodeErr;
+        }
         if (epoch !== lbTiles.epoch) return;
         lbTiles.uploadQueue.push({
           epoch, tx, ty, key, bitmap: bmp, t0,
@@ -5446,7 +6356,9 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       if (lbTiles.tiffBands) {
         if (lbTiles.bandNeedsSessionMeta) {
           if (!lbTiles.bandComplete && !lbTiles.failed && lightboxNeedsTiles()) {
-            ensureTiffTileOpen(lbTiles.epoch, lbTiles.sourceKey).catch(() => {
+            const openEpoch = lbTiles.epoch;
+            ensureTiffTileOpen(openEpoch, lbTiles.sourceKey).catch(() => {
+              if (openEpoch !== lbTiles.epoch) return;
               lbTiles.failed = true;
               updateLightboxTileLoadingUI();
             });
@@ -5518,13 +6430,25 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       if (!reply || !reply.meta || !reply.meta.ok) {
         throw new Error((reply && reply.meta && reply.meta.error) || t("无法生成瓦片"));
       }
-      await tilePutBundle(sourceKey, reply.meta, reply.payload);
-      return reply.meta;
+      const stored = await tilePutBundle(sourceKey, reply.meta, reply.payload);
+      return { meta: reply.meta, stored };
     });
     tileBuildChain = job.catch(() => null);
-    job.then((meta) => {
+    job.then((result) => {
       if (epoch !== lbTiles.epoch) return;
       lbTiles.building = false;
+      const meta = result && result.meta;
+      if (meta && !(result && result.stored)) {
+        // Storage failed (quota/unavailable): keep the built meta in memory
+        // for this session but avoid treating every read as "missing" forever.
+        lbTiles.meta = meta;
+        lbTiles.failed = false;
+        lbTiles.missing.clear();
+        lbTiles.storageDegraded = true;
+        scheduleLightboxTileUpdate(0);
+        updateLightboxTileLoadingUI();
+        return;
+      }
       if (meta) {
         lbTiles.meta = meta;
         lbTiles.failed = false;
@@ -5642,6 +6566,10 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       lbTiles.warmTimer = 0;
       if (!lb.open || token !== lb.loadToken || epoch !== lbTiles.epoch) return;
       if (!lbTiles.tiffBands) return;
+      // Do not read the whole file into WASM while the user is only viewing
+      // the fit-size base image. Opening is done on demand when tiles are
+      // actually needed (zooming in / 100%).
+      if (lightboxTileLayerStrength() <= 0.01) return;
       ensureTiffTileOpen(epoch, sourceKey).catch(() => { /* warmup is best-effort */ });
     }, lbTiles.bandNeedsSessionMeta ? 350 : 700);
   }
@@ -5677,8 +6605,9 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
           const meta = reply && reply.meta;
           if (!meta || !meta.ok) throw new Error((meta && meta.error) || t("无法生成瓦片"));
           const storeMeta = { ...meta, partial: true, complete: false };
-          await tilePutBundle(sourceKey, storeMeta, reply.payload);
+          const stored = await tilePutBundle(sourceKey, storeMeta, reply.payload);
           if (epoch !== lbTiles.epoch) return;
+          if (!stored) throw new Error(t("无法生成瓦片"));
           if (lbTiles.meta) {
             lbTiles.meta.cols = meta.cols;
             lbTiles.meta.rows = meta.rows;
@@ -5774,11 +6703,13 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     return null;
   }
 
-  async function requestLightboxBaseBlob(file, item, box) {
+  async function requestLightboxBaseBlob(file, item, box, token) {
     let lastErr = null;
     for (const fmt of ["webp", "png"]) {
+      if (token != null && token !== lb.loadToken) return null;
       try {
         const reply = await thumbPool.requestPreview(file, box.w, box.h, fmt, [255, 255, 255], item.meta);
+        if (token != null && token !== lb.loadToken) return null;
         if (reply && reply.blob) return reply;
       } catch (err) {
         lastErr = err;
@@ -5804,6 +6735,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (existingBase) {
       gpuUseTexture(existingBase, baseKey);
       loadLightboxTileMeta(sourceKey, token, epoch);
+      warmTiffTileSession(token, epoch, sourceKey);
       scheduleLightboxTileUpdate(0);
       return true;
     }
@@ -5847,7 +6779,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (token !== lb.loadToken) return true;
     if (!blob) {
       try {
-        const reply = await requestLightboxBaseBlob(file, item, box);
+        const reply = await requestLightboxBaseBlob(file, item, box, token);
         if (token !== lb.loadToken) return true;
         if (!reply || !reply.blob) throw new Error(t("无法生成预览"));
         blob = reply.blob;
@@ -5932,7 +6864,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         } catch (_) { /* blurred placeholder is best-effort */ }
       }
       try {
-        const reply = await requestLightboxBaseBlob(file, item, box);
+        const reply = await requestLightboxBaseBlob(file, item, box, token);
         if (token !== lb.loadToken) return true;
         if (!reply || !reply.blob) throw new Error(t("无法生成预览"));
         blob = reply.blob;
@@ -6010,6 +6942,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   function drawLightbox() {
     if (!lb.open) return;
     if (gpuLb.isEnabled() && !lb.forceImg) {
+      if (ui.lb2dCanvas) { ui.lb2dCanvas.hidden = true; ui.lb2dCanvas.classList.remove("is-visible"); }
       const g = lbViewGeometry();
       gpuLb.resize(g.vw, g.vh, window.devicePixelRatio || 1);
       if (lb.tileMode && !lb.baseFull) {
@@ -6045,6 +6978,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       scheduleLightboxTileUpdate();
       return;
     }
+    if (ui.lb2dCanvas) { ui.lb2dCanvas.hidden = true; ui.lb2dCanvas.classList.remove("is-visible"); }
     const img = ui.lbImg;
     img.style.width = `${lb.naturalW}px`;
     img.style.height = `${lb.naturalH}px`;
@@ -6141,7 +7075,14 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       lb.tscale = lb.scale || lb.fitScale;
     }
     if (gpuLb.isEnabled()) {
-      if (lb.gpuTexture) lbReveal(lb.loadDir || 0);
+      // On window resize / orientation change (resetView=false) only the fit
+      // scale needs refreshing; a user zooming at 100% must not be thrown back
+      // to "fit" by lbReveal(). A fresh load (resetView=true) still reveals.
+      if (resetView) {
+        if (lb.gpuTexture) lbReveal(lb.loadDir || 0);
+      } else if (lb.gpuTexture && lb.alpha > 0) {
+        drawLightbox();
+      }
     } else {
       lb.scale = lb.tscale;
       if (resetView && !lbReducedMotion()) {
@@ -6303,7 +7244,11 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   }
 
   function gpuKey(item, src, stage) {
-    return `${item.id}|${src}|${stage}`;
+    // Output textures depend on the result generation; original textures only
+    // depend on the source file. Include both so a re-run never reuses stale
+    // output textures and reopening the same source still hits the cache.
+    if (src === "out") return `${item.id}|out|${item.resultRev || 0}|${stage}`;
+    return `${item.id}|orig|${stage}`;
   }
 
   function gpuPreviewBox(w, h) {
@@ -6367,26 +7312,41 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
   }
 
   // Warm the previous/next preview textures while the current image is shown.
+  const gpuPrefetchPending = new Set();
+
   function gpuPrefetch(item, src) {
     if (!gpuLb.isEnabled()) return;
     const list = lightboxItems();
     const idx = list.findIndex((i) => i.id === item.id);
-    if (idx < 0) return;
+    if (idx < 0 || list.length < 2) return;
+    const seen = new Set();
     for (const d of [1, -1]) {
       const neighbour = list[(idx + d + list.length) % list.length];
-      if (!neighbour || neighbour.id === item.id) continue;
+      if (!neighbour || neighbour.id === item.id || seen.has(neighbour.id)) continue;
+      seen.add(neighbour.id);
       const key = gpuKey(neighbour, src, "preview");
-      if (gpuLb.get(key)) continue;
+      if (gpuLb.get(key) || gpuPrefetchPending.has(key)) continue;
+      gpuPrefetchPending.add(key);
+      const epoch = lb.sessionEpoch;
       const dims = lightboxDims(neighbour, src);
       const box = gpuPreviewBox(dims.w, dims.h);
+      const tag = `prefetch|${epoch}`;
       lightboxSourceFile(neighbour, src).then((file) => {
-        if (!file || !gpuLb.isEnabled()) return null;
-        return thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? neighbour.meta : null);
+        if (!file || !gpuLb.isEnabled() || lb.sessionEpoch !== epoch || !lb.open) return null;
+        return thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? neighbour.meta : null, tag);
       }).then((r) => {
         if (!r) return;
-        try { gpuLb.put(key, r.bitmap, r.width, r.height); } catch (_) { /* ignore */ }
-        try { r.bitmap.close(); } catch (_) { /* ignore */ }
-      }).catch(() => { /* prefetch is best-effort */ });
+        try {
+          // Drop the result if the user moved on / closed the lightbox while
+          // the decode was in flight.
+          if (lb.open && lb.sessionEpoch === epoch && gpuLb.isEnabled() && !gpuLb.get(key)) {
+            gpuLb.put(key, r.bitmap, r.width, r.height);
+          }
+        } catch (_) { /* ignore */ } finally {
+          try { r.bitmap.close(); } catch (_) { /* ignore */ }
+        }
+      }).catch(() => { /* prefetch is best-effort */ })
+        .finally(() => { gpuPrefetchPending.delete(key); });
     }
   }
 
@@ -6428,18 +7388,22 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     const file = await lightboxSourceFile(item, src);
     if (token !== lb.loadToken) return false;
     if (!file) {
-      if (lb.gpuTexture) setLightboxBaseLoading(false);
-      return !!lb.gpuTexture;
+      // A thumbnail is not a successful decode; let the caller fall back to
+      // the <img> renderer or show an error instead of silently stopping.
+      if (previewEntry && lb.gpuTexture) { setLightboxBaseLoading(false); return true; }
+      return false;
     }
 
     if (!previewEntry) {
       const box = gpuPreviewBox(dims.w, dims.h);
       try {
-        const r = await thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? item.meta : null);
+        const r = await thumbPool.requestDecode(file, box.w, box.h, src === "orig" ? item.meta : null, `main|${lb.sessionEpoch}`);
         if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return false; }
         gpuSetStage(r.bitmap, previewKey, !!lb.gpuTexture);
       } catch (_) {
-        return !!lb.gpuTexture;
+        // Preview decode failed after a thumbnail was shown: fall back rather
+        // than leaving the user stuck on a blurry thumbnail with no error.
+        return false;
       }
       if (token !== lb.loadToken) return true;
     }
@@ -6450,7 +7414,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (dims.w <= gpuLb.maxTex() && dims.h <= gpuLb.maxTex()
       && dims.w * dims.h * 4 <= 256 * 1024 * 1024 && !gpuLb.get(fullKey)) {
       try {
-        const r = await thumbPool.requestDecode(file, 0, 0, src === "orig" ? item.meta : null);
+        const r = await thumbPool.requestDecode(file, 0, 0, src === "orig" ? item.meta : null, `main|${lb.sessionEpoch}`);
         if (token !== lb.loadToken) { try { r.bitmap.close(); } catch (_) {} return true; }
         gpuSetStage(r.bitmap, fullKey, true);
       } catch (_) { /* preview stays usable */ }
@@ -6472,6 +7436,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     try { gpuLb.hide(); } catch (_) { /* ignore */ }
     ui.lbCanvas.hidden = true;
     ui.lbCanvas.classList.remove("is-visible");
+    if (ui.lb2dCanvas) { ui.lb2dCanvas.hidden = true; ui.lb2dCanvas.classList.remove("is-visible"); }
     ui.lbImg.hidden = true;
     ui.lbImg.onload = null;
     ui.lbImg.onerror = null;
@@ -6499,8 +7464,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     // exact <img>/texture behaviour). Only large originals switch to the
     // base + 1024px tile-ring pipeline.
     const small = src !== "orig"
-      || dims.w * dims.h <= 8_000_000
-      || Math.max(dims.w, dims.h) <= 2560;
+      || (dims.w * dims.h <= 8_000_000 && Math.max(dims.w, dims.h) <= 2560);
     lb.baseFull = small;
     lb.tileMode = !small;
     const bandFmt = item.meta && item.meta.format;
@@ -6615,6 +7579,15 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
 
   function showLightboxItem(item, dir = 0) {
     lb.itemId = item.id;
+    lb.sessionEpoch = (lb.sessionEpoch || 0) + 1;
+    thumbPool.cancelByTag("prefetch|");
+    thumbPool.cancelByTag("main|");
+    // A new lightbox session / navigation always starts a fresh render batch,
+    // even when it is the same item id. Otherwise a cached texture would be
+    // presented with the alpha left at 0 by loadLightboxImage() (black screen).
+    lb.renderKey = "";
+    lb.presentedKey = "";
+    lb.viewLocked = false;
     lb.zoomMode = "fit";
     lb.x = lb.tx = 0;
     lb.y = lb.ty = 0;
@@ -6638,6 +7611,8 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       lb.geoDirty = true;
       ui.lightbox.hidden = false;
       document.body.classList.add("lb-open");
+      const pageEl = document.querySelector(".page");
+      if (pageEl) pageEl.inert = true;
     }
     lb.src = "orig";
     showLightboxItem(item);
@@ -6648,6 +7623,12 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     if (!lb.open) return;
     lb.open = false;
     lb.itemId = null;
+    lb.sessionEpoch = (lb.sessionEpoch || 0) + 1;
+    thumbPool.cancelByTag("prefetch|");
+    thumbPool.cancelByTag("main|");
+    lb.renderKey = "";
+    lb.presentedKey = "";
+    lb.viewLocked = false;
     lb.loadToken++;
     lbStopAnim();
     resetLightboxTiles();
@@ -6661,6 +7642,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     try { gpuLb.hide(); } catch (_) { /* ignore */ }
     ui.lbCanvas.hidden = true;
     ui.lbCanvas.classList.remove("is-visible");
+    if (ui.lb2dCanvas) { ui.lb2dCanvas.hidden = true; ui.lb2dCanvas.classList.remove("is-visible"); }
     if (lb.url) { try { URL.revokeObjectURL(lb.url); } catch (_) { /* ignore */ } lb.url = null; }
     ui.lightbox.hidden = true;
     ui.lbImg.hidden = true;
@@ -6673,6 +7655,10 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     ui.lbPlaceholder.hidden = true;
     ui.lbViewport.classList.remove("is-dragging");
     document.body.classList.remove("lb-open");
+    // Opening the dialog set the background page inert for the focus trap.
+    // Clear it before restoring focus, otherwise every control stays dead.
+    const pageEl = document.querySelector(".page");
+    if (pageEl) pageEl.inert = false;
     lb.drag = null;
     lb.touch = null;
     lb.pinch = null;
@@ -6853,6 +7839,8 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     return !!openSheetName;
   }
 
+  let prevSheetFocus = null;
+
   function openSheet(name) {
     const next = name === "inspector" ? "inspector" : "settings";
     const mobile = isMobileViewport();
@@ -6860,25 +7848,60 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     // on mid-width desktops where the third column is collapsed.
     if (next === "settings" && !mobile) return;
     if (next === "inspector" && !mobile && !inspectorHidden()) return;
+    if (!openSheetName) prevSheetFocus = document.activeElement;
     openSheetName = next;
     ui.settingsPanel.classList.toggle("is-open", next === "settings");
     ui.inspectorPanel.classList.toggle("is-open", next === "inspector");
+    const panel = next === "inspector" ? ui.inspectorPanel : ui.settingsPanel;
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
     ui.sheetBackdrop.hidden = false;
     document.body.classList.add("sheet-open");
+    const closeBtn = panel.querySelector(".sheet-close");
+    if (closeBtn) { try { closeBtn.focus({ preventScroll: true }); } catch (_) { /* ignore */ } }
   }
 
   function closeSheet() {
     openSheetName = null;
-    if (ui.settingsPanel) ui.settingsPanel.classList.remove("is-open");
-    if (ui.inspectorPanel) ui.inspectorPanel.classList.remove("is-open");
+    for (const panel of [ui.settingsPanel, ui.inspectorPanel]) {
+      if (!panel) continue;
+      panel.classList.remove("is-open");
+      panel.removeAttribute("role");
+      panel.removeAttribute("aria-modal");
+    }
     if (ui.sheetBackdrop) ui.sheetBackdrop.hidden = true;
     document.body.classList.remove("sheet-open");
+    if (prevSheetFocus && typeof prevSheetFocus.focus === "function") {
+      try { prevSheetFocus.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }
+    prevSheetFocus = null;
   }
 
   // -------------------------------------------------------------- keyboard
+  function trapFocus(e, container) {
+    if (!container || e.key !== "Tab") return false;
+    const focusable = [...container.querySelectorAll(
+      'button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => el.offsetParent !== null);
+    if (!focusable.length) { e.preventDefault(); return true; }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || !container.contains(active)) { e.preventDefault(); last.focus(); return true; }
+    } else if (active === last || !container.contains(active)) {
+      e.preventDefault(); first.focus(); return true;
+    }
+    return false;
+  }
+
   function onKeyDown(e) {
     if (e.defaultPrevented) return;
+    // Never hijack browser shortcuts (Ctrl+0 / Ctrl+1 / Ctrl+± …).
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape" && zipBusy && zipAbort) { e.preventDefault(); zipAbort.abort(); return; }
     if (lb.open) {
+      if (trapFocus(e, ui.lightbox)) return;
       if (e.key === "Escape") { e.preventDefault(); closeLightbox(); return; }
       if (e.key === "ArrowLeft") { e.preventDefault(); lightboxNavigate(-1); return; }
       if (e.key === "ArrowRight") { e.preventDefault(); lightboxNavigate(1); return; }
@@ -6889,11 +7912,26 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       return;
     }
     if (e.key === "Escape" && sheetIsOpen()) { e.preventDefault(); closeSheet(); return; }
+    if (sheetIsOpen()) {
+      const panel = openSheetName === "inspector" ? ui.inspectorPanel : ui.settingsPanel;
+      if (trapFocus(e, panel)) return;
+    }
     const t = e.target;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-    if (e.key === "Enter" && state.activeId != null) {
-      const item = itemById(state.activeId);
-      if (item && item.meta && item.status !== "error" && t && t.closest && t.closest(".thumb-grid, .ledger")) {
+    const tag = t && t.tagName;
+    const textEntry = t && (tag === "TEXTAREA" || tag === "SELECT" || t.isContentEditable ||
+      (tag === "INPUT" && t.type !== "checkbox" && t.type !== "radio"));
+    if (textEntry) return;
+    if (e.key === "Enter" || e.key === " ") {
+      let item = null;
+      const host = t && t.closest ? t.closest(".thumb-card, #fileRows tr[data-id]") : null;
+      if (host) item = itemById(Number(host.dataset.id));
+      if (!item && state.activeId != null && t && t.closest && t.closest(".thumb-grid, .ledger, #previewFrame")) {
+        item = itemById(state.activeId);
+      }
+      // Space only opens from the preview frame; on cards/rows it is reserved
+      // for scrolling and checkbox interaction.
+      if (e.key === " " && !(t && t.id === "previewFrame")) item = null;
+      if (item && item.meta && item.status !== "error") {
         e.preventDefault();
         openLightbox(item.id);
       }
@@ -6937,6 +7975,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     ui.summaryClose.addEventListener("click", hideSummary);
     ui.exportZipBtn.addEventListener("click", exportZip);
     ui.shareZipBtn.addEventListener("click", shareZip);
+    if (ui.exportAgainBtn) ui.exportAgainBtn.addEventListener("click", restoreSummary);
 
     // import / export mode
     ui.importPickBtn.addEventListener("click", () => { if (!ui.importPickBtn.disabled) ui.fileInput.click(); });
@@ -6983,11 +8022,11 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       const v = readNum(ui.edgeValue);
       if (settings.mode === "long_edge") settings.longEdge = v;
       else settings.shortEdge = v;
-      commitSettings({ rows: true });
+      scheduleSettingsCommit({ rows: true });
     });
-    ui.fitW.addEventListener("input", () => { settings.fitW = readNum(ui.fitW); commitSettings({ rows: true }); });
-    ui.fitH.addEventListener("input", () => { settings.fitH = readNum(ui.fitH); commitSettings({ rows: true }); });
-    ui.percentValue.addEventListener("input", () => { settings.percent = readNum(ui.percentValue); commitSettings({ rows: true }); });
+    ui.fitW.addEventListener("input", () => { settings.fitW = readNum(ui.fitW); scheduleSettingsCommit({ rows: true }); });
+    ui.fitH.addEventListener("input", () => { settings.fitH = readNum(ui.fitH); scheduleSettingsCommit({ rows: true }); });
+    ui.percentValue.addEventListener("input", () => { settings.percent = readNum(ui.percentValue); scheduleSettingsCommit({ rows: true }); });
     ui.percentChips.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-val]");
       if (!b || b.disabled) return;
@@ -7006,7 +8045,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     ui.qualityRange.addEventListener("input", () => {
       const v = Math.round(Number(ui.qualityRange.value));
       settings.quality = Math.min(100, Math.max(1, Number.isFinite(v) ? v : 82));
-      commitSettings({ rows: false });
+      scheduleSettingsCommit({ rows: false });
     });
     ui.pngCompression.addEventListener("change", () => {
       if (ui.pngCompression.disabled) return;
@@ -7016,7 +8055,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     });
     ui.bgColor.addEventListener("input", () => {
       settings.background = /^#[0-9a-fA-F]{6}$/.test(ui.bgColor.value) ? ui.bgColor.value.toLowerCase() : "#ffffff";
-      commitSettings({ rows: false });
+      scheduleSettingsCommit({ rows: false });
     });
     ui.engineSeg.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-engine]");
@@ -7032,11 +8071,11 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       settings.outputMode = r.value === "subfolder" ? "subfolder" : "same";
       commitSettings({ rows: false });
     });
-    ui.subfolderName.addEventListener("input", () => { settings.subfolder = ui.subfolderName.value; commitSettings({ rows: false }); });
+    ui.subfolderName.addEventListener("input", () => { settings.subfolder = ui.subfolderName.value; scheduleSettingsCommit({ rows: false }); });
     ui.suffixInput.addEventListener("input", () => {
       settings.suffix = ui.suffixInput.value;
       settings.suffixEdited = true;
-      commitSettings({ rows: false });
+      scheduleSettingsCommit({ rows: false });
     });
     ui.suffixReset.addEventListener("click", () => {
       if (ui.suffixReset.disabled) return;
@@ -7066,6 +8105,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       if (!b || b.disabled || isBusy()) return;
       const v = b.dataset.view === "list" ? "list" : "grid";
       if (settings.view === v) return;
+      flushSettingsCommit();
       settings.view = v;
       saveSettings();
       applyView({ animate: false });
@@ -7213,10 +8253,19 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
       lb.hasImage = false;
       lb.alpha = lb.talpha = 0;
       lbStopAnim();
+      // The WebGPU context is permanently lost; reset the 2D fallback state
+      // and reload through the <img> path. A later 2D-context attempt on the
+      // same canvas is impossible, so the <img> renderer is the safe fallback.
+      lbTiles.canvasCtx = null;
+      lb.forceImg = true;
       try { ui.lbImg.hidden = true; } catch (_) { /* ignore */ }
       if (lb.open) loadLightboxImage();
     });
-    gpuLb.init();
+    gpuLb.init().then((ok) => {
+      // If the lightbox was opened before WebGPU finished initializing it was
+      // rendered with the <img> fallback; reload it into the GPU renderer.
+      if (ok && lb.open && !lb.gpuTexture) loadLightboxImage();
+    }).catch(() => { /* stays on <img> fallback */ });
     resolveActivePresetOnLoad();
     bindEvents();
     renderEmptyModeUI();
@@ -7239,8 +8288,13 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     document.documentElement.dataset.appReady = "1";
   }
 
-  // Debug / test hook (used by automated tests; harmless in production).
-  window.__imgresizer = {
+  // Debug / test hook: exposed for local files, localhost and explicit ?debug=1
+  // only, so production builds do not expose worker pools / cache internals.
+  const debugHookEnabled = location.protocol === "file:"
+    || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)
+    || /[?&]debug=1\b/.test(location.search);
+  if (debugHookEnabled) window.__imgresizer = {
+    cacheVersions: { thumb: THUMB_CACHE_VERSION, meta: META_CACHE_VERSION, exif: EXIF_CACHE_VERSION, tile: TILE_CACHE_VERSION },
     get state() { return state; },
     get settings() { return settings; },
     computeDims,
@@ -7275,6 +8329,7 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
     },
     get cacheStats() { return { ...cacheStats }; },
     get thumbCacheBudget() { return thumbCacheBudget; },
+    get lightboxRenderer() { return gpuLb.isEnabled() ? "gpu" : "img"; },
     get bench() { return benchEvents.slice(); },
     resetLightboxTiles,
     get lightboxView() {
@@ -7303,7 +8358,8 @@ struct VertexOut { @builtin(position) position: vec4f, @location(0) uv: vec2f, }
         tilePending: lbTiles.pending.size,
         tileMemory: lbTiles.canvasBitmaps.size,
         tileMissing: lbTiles.missing.size,
-        canvasVisible: !ui.lbCanvas.hidden && ui.lbCanvas.classList.contains("is-visible"),
+        canvasVisible: (!ui.lbCanvas.hidden && ui.lbCanvas.classList.contains("is-visible"))
+          || (!!ui.lb2dCanvas && !ui.lb2dCanvas.hidden && ui.lb2dCanvas.classList.contains("is-visible")),
       };
     },
   };

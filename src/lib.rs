@@ -138,7 +138,7 @@ pub extern "C" fn thumbnail(ptr: *const u8, len: usize) -> u32 {
             set_result(&meta, &t.bytes);
         }
         None => {
-            let meta = json!({ "ok": false, "error": "未找到内置缩略图" });
+            let meta = json!({ "ok": false, "error": "未找到内置缩略图", "errorCode": "no_embedded_thumbnail" });
             set_result(&meta, &[]);
         }
     }
@@ -166,7 +166,7 @@ pub extern "C" fn photoshop_thumbnail(ptr: *const u8, len: usize) -> u32 {
             set_result(&meta, &t.bytes);
         }
         None => {
-            let meta = json!({ "ok": false, "error": "未找到内置缩略图" });
+            let meta = json!({ "ok": false, "error": "未找到内置缩略图", "errorCode": "no_embedded_thumbnail" });
             set_result(&meta, &[]);
         }
     }
@@ -244,6 +244,14 @@ pub extern "C" fn tiles_range(ptr: *const u8, len: usize, ty_start: u32, ty_end:
         }
         return 0;
     }
+    // Without an open JPEG tile session the range is ignored by the full
+    // builder; reject explicitly so callers do not accidentally decode all
+    // tiles when they asked for one band.
+    if ptr.is_null() || len == 0 {
+        let e = CoreError::new("tile_session_required", "瓦片会话尚未打开");
+        set_result(&e.to_meta(), &[]);
+        return 0;
+    }
     tiles_common(ptr, len, Some((ty_start, ty_end)))
 }
 
@@ -252,10 +260,11 @@ fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
         return Err(CoreError::new("invalid_input", "输入数据不完整"));
     }
     let opts_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
-    if input.len() < 4 + opts_len {
-        return Err(CoreError::new("invalid_input", "参数数据不完整"));
-    }
-    let v: Value = serde_json::from_slice(&input[4..4 + opts_len])
+    let opts_end = match 4usize.checked_add(opts_len) {
+        Some(v) if v <= input.len() => v,
+        _ => return Err(CoreError::new("invalid_input", "参数数据不完整")),
+    };
+    let v: Value = serde_json::from_slice(&input[4..opts_end])
         .map_err(|e| CoreError::new("invalid_options", format!("参数解析失败：{e}")))?;
     let tile_size = v
         .get("tileSize")
@@ -267,7 +276,7 @@ fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
         .and_then(Value::as_u64)
         .unwrap_or(85)
         .clamp(1, 100) as u8;
-    let image_bytes = &input[4 + opts_len..];
+    let image_bytes = &input[opts_end..];
     if image_bytes.is_empty() {
         return Err(CoreError::new("empty", "图片为空"));
     }
@@ -292,10 +301,34 @@ fn tiles_common(ptr: *const u8, len: usize, row_range: Option<(u32, u32)>) -> u3
     } else if jpeg_scaled::is_jpeg_magic(image_bytes) {
         jpeg_scaled::jpeg_tiles(image_bytes, tile_size, quality)
     } else {
-        Err(CoreError::new(
-            "tile_unsupported",
-            "此格式暂不支持高分辨率瓦片缓存",
-        ))
+        // Generic raster fallback (PNG / WebP / GIF / BMP): previously these
+        // returned tile_unsupported after native tiling failed, leaving large
+        // PNG/WebP files with no HD tiles at all.
+        (|| -> Result<tile_bundle::TileBundle, CoreError> {
+            let img = image::load_from_memory(image_bytes).map_err(|e| {
+                let detail = e.to_string();
+                CoreError::new("decode_failed", format!("解码失败：{detail}"))
+                    .with_args(json!({ "detail": detail }))
+            })?;
+            let w = img.width();
+            let h = img.height();
+            if w == 0 || h == 0 {
+                return Err(CoreError::new("zero_dimensions", "图片尺寸为 0"));
+            }
+            if w as u64 * h as u64 > MAX_PIXELS {
+                let mp = (w as f64 * h as f64 / 1_000_000.0).round() as u64;
+                return Err(CoreError::new(
+                    "too_large",
+                    format!("图片像素过大（约 {mp} MP），浏览器版单张上限约 100 MP"),
+                )
+                .with_args(json!({ "mp": mp })));
+            }
+            let orientation = read_orientation(image_bytes);
+            let img = apply_orientation(img, orientation);
+            let (ow, oh) = (img.width(), img.height());
+            tile_bundle::TileBundle::from_dynamic_image(img, ow, oh, tile_size, quality)
+                .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))
+        })()
     };
     match result {
         Ok(bundle) => set_result(&bundle.to_meta(), &bundle.payload),
@@ -312,6 +345,11 @@ fn set_result(meta: &Value, payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(payload);
+    // Release a previously huge buffer instead of keeping its capacity
+    // resident in the long-lived worker while idle.
+    if out.capacity() > 4 * 1024 * 1024 && out.len() * 4 < out.capacity() {
+        out.shrink_to_fit();
+    }
     unsafe {
         *std::ptr::addr_of_mut!(RESULT) = out;
     }
@@ -628,23 +666,23 @@ fn decode_user_comment(bytes: &[u8]) -> String {
         let rest = &bytes[8..];
         if prefix.starts_with(b"ASCII") {
             let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-            let text = String::from_utf8_lossy(&rest[..end]).trim().to_string();
-            if !text.is_empty() {
-                return text;
-            }
+            // Empty ASCII payloads must not fall through and decode the
+            // "ASCII" prefix itself as the comment text.
+            return String::from_utf8_lossy(&rest[..end]).trim().to_string();
         } else if prefix.starts_with(b"UNICODE") {
-            let mut units: Vec<u16> = rest
+            // UCS-2/UTF-16 comments carry an optional BOM; support both endian
+            // orders instead of assuming UTF-16BE.
+            let body = if rest.starts_with(&[0xFF, 0xFE]) || rest.starts_with(&[0xFE, 0xFF]) { &rest[2..] } else { rest };
+            let le = rest.starts_with(&[0xFF, 0xFE]);
+            let mut units: Vec<u16> = body
                 .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
                 .take_while(|&u| u != 0)
                 .collect();
             if units.first() == Some(&0xFEFF) {
                 units.remove(0);
             }
-            let text = String::from_utf16_lossy(&units).trim().to_string();
-            if !text.is_empty() {
-                return text;
-            }
+            return String::from_utf16_lossy(&units).trim().to_string();
         }
     }
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -776,6 +814,12 @@ fn parse_options(bytes: &[u8]) -> Result<ProcessOptions, CoreError> {
             "目标像素必须大于 0",
         ));
     }
+    if matches!(mode.as_str(), "short_edge" | "long_edge" | "fit" | "percent") && value > 100_000.0 {
+        return Err(CoreError::new(
+            "invalid_options",
+            "目标像素不能超过 100000",
+        ));
+    }
     if mode == "percent" && (value <= 0.0 || value > 1000.0) {
         return Err(CoreError::new(
             "invalid_options",
@@ -850,17 +894,20 @@ fn process_inner(input: &[u8]) -> (Value, Vec<u8>) {
         );
     }
     let opts_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
-    if input.len() < 4 + opts_len {
-        return (
-            CoreError::new("invalid_input", "参数数据不完整").to_meta(),
-            Vec::new(),
-        );
-    }
-    let opts = match parse_options(&input[4..4 + opts_len]) {
+    let opts_end = match 4usize.checked_add(opts_len) {
+        Some(v) if v <= input.len() => v,
+        _ => {
+            return (
+                CoreError::new("invalid_input", "参数数据不完整").to_meta(),
+                Vec::new(),
+            );
+        }
+    };
+    let opts = match parse_options(&input[4..opts_end]) {
         Ok(o) => o,
         Err(e) => return (e.to_meta(), Vec::new()),
     };
-    let image_bytes = &input[4 + opts_len..];
+    let image_bytes = &input[opts_end..];
     if image_bytes.is_empty() {
         return (CoreError::new("empty", "图片为空").to_meta(), Vec::new());
     }
@@ -943,6 +990,16 @@ fn run_pipeline(
 
     // 3. Resize (Lanczos3, alpha-aware). Never upscale unless asked.
     let (out_w, out_h) = compute_dims(in_w, in_h, opts);
+    if out_w as u64 * out_h as u64 > MAX_OUTPUT_PIXELS {
+        let mp = (out_w as f64 * out_h as f64 / 1_000_000.0).round();
+        return Err(
+            CoreError::new(
+                "output_too_large",
+                format!("输出尺寸 {out_w}×{out_h}（约 {mp:.0} MP）超过浏览器版 100 MP 上限，请设置更小的目标尺寸"),
+            )
+            .with_args(json!({ "w": out_w, "h": out_h, "mp": mp as u64 })),
+        );
+    }
     let resized = (out_w, out_h) != (in_w, in_h);
     if resized {
         img = resize_image(img, out_w, out_h)?;
@@ -1154,6 +1211,67 @@ fn format_name(f: ImageFormat) -> &'static str {
     }
 }
 
+/// Minimal raw EXIF APP1 parser used as a fallback when the `exif` crate
+/// fails to surface IFD0 orientation on unusual (but valid) JPEGs.
+fn read_raw_exif_orientation(bytes: &[u8]) -> Option<u32> {
+    let head = &bytes[..bytes.len().min(512 * 1024)];
+    let marker = b"Exif\0\0";
+    let pos = head.windows(marker.len()).position(|w| w == marker)?;
+    let tiff = &head[pos + marker.len()..];
+    if tiff.len() < 8 { return None; }
+    let le = match &tiff[..2] { b"II" => true, b"MM" => false, _ => return None };
+    let u16at = |off: usize| -> Option<u16> {
+        let b = tiff.get(off..off + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32at = |off: usize| -> Option<u32> {
+        let b = tiff.get(off..off + 4)?;
+        Some(if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    let ifd0 = u32at(4)? as usize;
+    let n = u16at(ifd0)? as usize;
+    for k in 0..n {
+        let e = ifd0 + 2 + k * 12;
+        let tag = u16at(e)?;
+        if tag != 0x0112 { continue; }
+        let typ = u16at(e + 2)?;
+        let count = u32at(e + 4)? as usize;
+        if count < 1 { return None; }
+        let value = match typ {
+            3 => {
+                let raw = if count == 1 { u16at(e + 8)? as u32 } else { u32at(u32at(e + 8)? as usize)? };
+                raw
+            }
+            4 => if count == 1 { u32at(e + 8)? } else { u32at(u32at(e + 8)? as usize)? },
+            _ => return None,
+        };
+        if (1..=8).contains(&value) { return Some(value); }
+    }
+    None
+}
+
+fn read_xmp_orientation(bytes: &[u8]) -> Option<u32> {
+    // Some desktop photo viewers write rotation to XMP (tiff:Orientation)
+    // while leaving the EXIF tag at 1. Browsers honour that XMP value via
+    // imageOrientation="from-image", so the WASM metadata must too.
+    let head = &bytes[..bytes.len().min(256 * 1024)];
+    let text = String::from_utf8_lossy(head);
+    for marker in ["tiff:Orientation", "Orientation"] {
+        let mut from = 0usize;
+        while let Some(pos) = text[from..].find(marker) {
+            let rest = &text[from + pos + marker.len()..];
+            let digits: String = rest.chars().skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u32>() {
+                if (1..=8).contains(&v) { return Some(v); }
+            }
+            from += pos + marker.len();
+            if from >= text.len() { break; }
+        }
+    }
+    None
+}
+
 pub(crate) fn read_orientation(bytes: &[u8]) -> u32 {
     if tiff_stream::is_tiff_magic(bytes) {
         if let Some(o) = tiff_stream::read_orientation(bytes) {
@@ -1161,13 +1279,19 @@ pub(crate) fn read_orientation(bytes: &[u8]) -> u32 {
         }
     }
     let mut cursor = Cursor::new(bytes);
-    let Ok(data) = exif::Reader::new().read_from_container(&mut cursor) else {
-        return 1;
-    };
-    data.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0))
+    let exif_orientation = exif::Reader::new().read_from_container(&mut cursor)
+        .ok()
+        .and_then(|data| {
+            data.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|field| field.value.get_uint(0))
+        })
         .filter(|v| (1..=8).contains(v))
-        .unwrap_or(1)
+        .unwrap_or(1);
+    if exif_orientation != 1 {
+        return exif_orientation;
+    }
+    if let Some(o) = read_raw_exif_orientation(bytes) { return o; }
+    read_xmp_orientation(bytes).unwrap_or(1)
 }
 
 pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {

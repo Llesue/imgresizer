@@ -7,7 +7,7 @@
     "features": [
       "批量压缩图片",
       "自定义尺寸缩放",
-      "JPG / PNG / WebP / BMP / GIF / TIFF 格式转换",
+      "读取 JPG / PNG / WebP / BMP / GIF / TIFF，输出 JPG / PNG / WebP",
       "去除 EXIF 与 GPS 定位信息",
       "浏览器本地处理 · 0 上传",
       "离线可用"
@@ -21,7 +21,7 @@
     "features": [
       "Batch image compression",
       "Custom resize rules",
-      "Convert between JPG, PNG, WebP, BMP, GIF and TIFF",
+      "Read JPG, PNG, WebP, BMP, GIF and TIFF; export JPG, PNG or WebP",
       "Strip EXIF and GPS metadata",
       "100% in-browser processing · 0 uploads",
       "Works offline"
@@ -35,7 +35,7 @@
     "features": [
       "Compresión de imágenes por lotes",
       "Reglas de redimensionado personalizadas",
-      "Conversión entre JPG, PNG, WebP, BMP, GIF y TIFF",
+      "Lee JPG, PNG, WebP, BMP, GIF y TIFF; exporta JPG, PNG o WebP",
       "Eliminación de metadatos EXIF y GPS",
       "Procesamiento 100% local · 0 subidas",
       "Funciona sin conexión"

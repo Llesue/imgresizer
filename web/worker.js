@@ -117,6 +117,10 @@ async function processNative(file, info) {
       resizeQuality: "high",
     });
   } catch (_) {
+    // Browsers without resize options would materialise the full source
+    // bitmap. Only allow that for moderate images; large ones fall back to WASM.
+    const srcPixels = Math.max(0, Number(info.width_in) || 0) * Math.max(0, Number(info.height_in) || 0);
+    if (srcPixels > 24_000_000) throw new Error("当前浏览器不支持原生缩放，请使用 WASM 引擎");
     bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   }
   try {
@@ -240,17 +244,22 @@ self.onmessage = async (event) => {
     self.postMessage({ id, meta: { ok: false, error: "未知的请求类型" } });
   } catch (err) {
     const message = String((err && err.message) || err);
-    // A WASM trap can poison the instance; rebuild it so later files still work.
-    try {
-      if (wasmModule) {
+    // Only a WASM trap can poison the instance. Ordinary business errors
+    // (e.g. unsupported WebP encoding) must not trigger a pointless rebuild.
+    if (/RuntimeError|unreachable|out of bounds|memory|wasm/i.test(message)) {
+      try {
+        if (wasmModule) {
+          ready = false;
+          await initWasm(wasmModule);
+        } else if (wasmBytesCopy) {
+          ready = false;
+          await initWasm(wasmBytesCopy.slice(0));
+        }
+      } catch (reinitErr) {
         ready = false;
-        await initWasm(wasmModule);
-      } else if (wasmBytesCopy) {
-        ready = false;
-        await initWasm(wasmBytesCopy.slice(0));
+        self.postMessage({ type: "init-error", error: String((reinitErr && reinitErr.message) || reinitErr) });
+        return;
       }
-    } catch (_) {
-      /* ignore re-init failure */
     }
     self.postMessage({ id, meta: { ok: false, error: message }, wasmBytes: wasmMemBytes() });
   }
