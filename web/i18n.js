@@ -693,16 +693,22 @@
     set("name", "twitter:description", seo.description);
     set("name", "twitter:image:alt", seo.ogImageAlt);
     // Static localized pages: keep canonical / og:url / hreflang and JSON-LD
-    // in sync when a visitor switches language manually.
+    // in sync when a visitor switches language manually. For any HTTP(S)
+    // deployment also adopt the actual serving origin, so forks and custom
+    // domains never inherit the build-time SITE_URL placeholder.
     const forced = window.__IMGRESIZER_LANG__;
-    if (forced) {
+    const liveOrigin = /^https?:$/.test(location.protocol) ? location.origin : null;
+    if (forced || liveOrigin) {
       try {
         const canon = head.querySelector('link[rel="canonical"]');
         if (canon) {
-          const u = new URL(canon.href);
-          u.pathname = u.pathname.replace(/\/(en|es)\/$/, "/");
-          if (lang === "en") u.pathname = u.pathname.replace(/\/$/, "/en/");
-          else if (lang === "es") u.pathname = u.pathname.replace(/\/$/, "/es/");
+          let u = new URL(canon.href);
+          if (liveOrigin) u = new URL(u.pathname + u.search, liveOrigin);
+          if (forced) {
+            u.pathname = u.pathname.replace(/\/(en|es)\/$/, "/");
+            if (lang === "en") u.pathname = u.pathname.replace(/\/$/, "/en/");
+            else if (lang === "es") u.pathname = u.pathname.replace(/\/$/, "/es/");
+          }
           canon.href = u.href;
           set("property", "og:url", u.href);
           for (const link of head.querySelectorAll('link[rel="alternate"][hreflang]')) {
