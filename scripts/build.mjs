@@ -25,21 +25,27 @@ function runCargo() {
   const cargoBin = path.join(process.env.USERPROFILE || process.env.HOME || "", ".cargo", "bin");
   const env = { ...process.env };
   env.PATH = `${cargoBin}${path.delimiter}${env.PATH || ""}`;
-  const r = spawnSync(cargoBin ? path.join(cargoBin, "cargo.exe") : "cargo", [
-    "build", "--release", "--locked", "--target", "wasm32-unknown-unknown",
-  ], { cwd: root, env, stdio: "inherit" });
-  if (r.error) {
-    // Fallback: maybe cargo is on PATH without .exe
-    const r2 = spawnSync("cargo", ["build", "--release", "--locked", "--target", "wasm32-unknown-unknown"], {
-      cwd: root, env, stdio: "inherit",
-    });
-    if (r2.status !== 0) process.exit(r2.status ?? 1);
-  } else if (r.status !== 0) {
-    process.exit(r.status ?? 1);
+  const args = ["build", "--release", "--locked", "--target", "wasm32-unknown-unknown"];
+  let r = spawnSync(cargoBin ? path.join(cargoBin, "cargo.exe") : "cargo", args, { cwd: root, env, stdio: "inherit" });
+  if (r.error) r = spawnSync("cargo", args, { cwd: root, env, stdio: "inherit" });
+  if (r.error || r.status !== 0) {
+    console.warn("[build] cargo build unavailable/failed; using committed prebuilt WASM instead.");
+    return false;
   }
+  return true;
 }
 
-if (!process.argv.includes("--skip-cargo")) runCargo();
+// The committed hashed WASM in dist/assets is the deploy-time fallback for
+// environments (like Cloudflare's build container) without a Rust toolchain.
+function findPrebuiltWasm() {
+  const dir = path.join(dist, "assets");
+  if (!fs.existsSync(dir)) return null;
+  const names = fs.readdirSync(dir).filter((n) => /^core\.[a-f0-9]+\.wasm$/.test(n)).sort();
+  if (!names.length) return null;
+  return fs.readFileSync(path.join(dir, names[names.length - 1]));
+}
+const prebuiltWasm = findPrebuiltWasm();
+if (process.env.BUILD_WASM === "1" || process.argv.includes("--build-wasm")) runCargo();
 function cleanDist(dir) {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -51,11 +57,6 @@ function cleanDist(dir) {
 cleanDist(dist);
 fs.mkdirSync(dist, { recursive: true });
 
-if (!fs.existsSync(wasmPath)) {
-  console.error("WASM not found:", wasmPath);
-  process.exit(1);
-}
-
 const read = (p) => fs.readFileSync(p, "utf8");
 const readOpt = (p) => (fs.existsSync(p) ? read(p) : "");
 
@@ -66,7 +67,11 @@ const worker = read(path.join(web, "worker.js"));
 const thumbWorker = read(path.join(web, "thumb-worker.js"));
 const i18n = read(path.join(web, "i18n.js"));
 const app = read(path.join(web, "app.js"));
-const wasm = fs.readFileSync(wasmPath);
+const wasm = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : prebuiltWasm;
+if (!wasm) {
+  console.error("WASM not found: neither target build nor committed dist/assets/core.*.wasm");
+  process.exit(1);
+}
 const wasmB64 = wasm.toString("base64");
 
 for (const [name, src] of [["worker.js", worker], ["thumb-worker.js", thumbWorker], ["i18n.js", i18n], ["app.js", app], ["seo.json", JSON.stringify(SEO)]]) {
