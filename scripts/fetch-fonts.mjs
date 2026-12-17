@@ -9,7 +9,33 @@ fs.mkdirSync(fontsDir, { recursive: true });
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 const latinUrl = "https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap";
-const cjkChars = "把大图，压到刚好的尺寸。处理规则检视窗先把一个文件夹放到台面上。短边长边限定框等比缩放不清理仅×·—0123456789.%px";
+// Collect every CJK character used by the UI sources (including dynamic
+// strings in app.js/i18n.js) so the embedded display-font subset covers the
+// whole interface instead of only the initial hero copy. Arbitrary user file
+// names still fall back to the system serif font.
+function collectCjkChars() {
+  let text = "";
+  for (const rel of ["web/index.html", "web/app.js", "web/i18n.js"]) {
+    const file = path.join(root, rel);
+    if (fs.existsSync(file)) text += fs.readFileSync(file, "utf8");
+  }
+  const chars = new Set(["×", "·", "—"]);
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (
+      (cp >= 0x3400 && cp <= 0x9fff) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0x3000 && cp <= 0x303f) ||
+      (cp >= 0xff00 && cp <= 0xffef) ||
+      (cp >= 0x2010 && cp <= 0x206f)
+    ) {
+      chars.add(ch);
+    }
+  }
+  return [...chars].sort().join("");
+}
+const cjkChars = collectCjkChars();
+console.log("cjk subset chars:", [...cjkChars].length);
 const cjkUrl = "https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@600&text=" + encodeURIComponent(cjkChars);
 
 async function fetchCss(url) {

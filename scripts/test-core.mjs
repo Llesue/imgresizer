@@ -9,6 +9,8 @@ import {
   buildHugeUnsupportedTiff,
   buildLongHeaderJpeg,
   buildJpegWithExifThumb,
+  buildTiffWithSecondaryThumb,
+  buildSolidRgbPng,
 } from "../tests/synthetic-fixtures.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -23,13 +25,12 @@ const ex = instance.exports;
 
 function readResult() {
   const mem = ex.memory.buffer;
-  const ptr = ex.result_ptr();
-  const total = ex.result_len();
-  const view = new DataView(mem, ptr, total);
-  const metaLen = view.getUint32(0, true);
-  const payloadLen = view.getUint32(4, true);
-  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(mem, ptr + 8, metaLen)));
-  const payload = new Uint8Array(mem, ptr + 8 + metaLen, payloadLen).slice();
+  const metaPtr = ex.result_meta_ptr();
+  const metaLen = ex.result_meta_len();
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(mem, metaPtr, metaLen)));
+  const payloadPtr = ex.result_payload_ptr();
+  const payloadLen = ex.result_payload_len();
+  const payload = new Uint8Array(mem, payloadPtr, payloadLen).slice();
   return { meta, payload };
 }
 
@@ -68,6 +69,52 @@ function tiles(bytes, options) {
   const res = readResult();
   ex.dealloc(ptr, total);
   return res;
+}
+
+function tilesRange(bytes, options, tyStart, tyEnd) {
+  const opts = new TextEncoder().encode(JSON.stringify(options));
+  const total = 4 + opts.length + bytes.length;
+  const ptr = ex.alloc(total);
+  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, opts.length, true);
+  mem.set(opts, 4);
+  mem.set(bytes, 4 + opts.length);
+  ex.tiles_range(ptr, total, tyStart, tyEnd);
+  const res = readResult();
+  ex.dealloc(ptr, total);
+  return res;
+}
+
+function tilesRangeRect(bytes, options, tyStart, tyEnd, txStart, txEnd) {
+  const opts = new TextEncoder().encode(JSON.stringify(options));
+  const total = 4 + opts.length + bytes.length;
+  const ptr = ex.alloc(total);
+  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+  new DataView(mem.buffer, ptr, 4).setUint32(0, opts.length, true);
+  mem.set(opts, 4);
+  mem.set(bytes, 4 + opts.length);
+  ex.tiles_range_rect(ptr, total, tyStart, tyEnd, txStart, txEnd);
+  const res = readResult();
+  ex.dealloc(ptr, total);
+  return res;
+}
+
+function tilesSessionOpen(bytes, options) {
+  const opts = new TextEncoder().encode(JSON.stringify(options));
+  const total = 4 + opts.length + bytes.length;
+  const ptr = ex.alloc(total);
+  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+  new DataView(mem.buffer, ptr, 4).setUint32(0, opts.length, true);
+  mem.set(opts, 4);
+  mem.set(bytes, 4 + opts.length);
+  ex.tiles_decode_session(ptr, total);
+  const res = readResult();
+  return { ptr, total, meta: res.meta };
+}
+
+function tilesSessionRect(ptr, total, tyStart, tyEnd, txStart, txEnd) {
+  ex.tiles_range_rect(ptr, total, tyStart, tyEnd, txStart, txEnd);
+  return readResult();
 }
 
 function thumbnail(bytes) {
@@ -292,7 +339,8 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   console.log("png compression sizes:", sizes);
   assert.ok(sizes.best <= sizes.fast, "best should not be larger than fast");
   assert.ok(sizes.default <= sizes.fast, "default should not be larger than fast");
-  assert.ok(sizes.best > 0 && sizes.best <= sizes.fast, "best should stay within the fast bound");
+  assert.ok(sizes.best <= sizes.default, "best should not be larger than default");
+  assert.ok(sizes.best > 0, "best PNG must be non-empty");
 }
 {
   const { meta } = processImage(load("small_300x200.jpg"), {
@@ -467,6 +515,113 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
     const { meta, payload } = processImage(tif, { mode: "none", format: "webp", noUpscale: true });
     assert.equal(meta.ok, true, meta.error);
     closePixels(rgba(payload), [[128, 128, 128, 255], [255, 0, 0, 255]], 4, "ycbcr");
+  }
+
+  // YCbCr ReferenceBlackWhite (tag 532) / YCbCrCoefficients (tag 529) are
+  // RATIONAL tags; verify video-range scaling and BT.709 coefficients apply.
+  {
+    const tif = buildTiff({
+      width: 2, height: 1, photometric: 6, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+      chromaSubsampling: [1, 1], samples: [16, 128, 128, 235, 128, 128],
+      extraTags: {
+        532: [5, [[16, 1], [235, 1], [128, 1], [240, 1], [128, 1], [240, 1]]],
+      },
+    });
+    const { meta, payload } = processImage(tif, { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(meta.ok, true, meta.error);
+    closePixels(rgba(payload), [[0, 0, 0, 255], [255, 255, 255, 255]], 2, "ycbcr video range RATIONAL");
+  }
+  {
+    const common = {
+      width: 1, height: 1, photometric: 6, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+      chromaSubsampling: [1, 1], samples: [128, 128, 255],
+    };
+    const plain = processImage(buildTiff(common), { mode: "none", format: "webp", noUpscale: true });
+    const bt709 = processImage(buildTiff({
+      ...common,
+      extraTags: { 529: [5, [[2126, 10000], [7152, 10000], [722, 10000]]] },
+    }), { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(plain.meta.ok, true, plain.meta.error);
+    assert.equal(bt709.meta.ok, true, bt709.meta.error);
+    const a = Array.from(plain.payload);
+    const b = Array.from(bt709.payload);
+    assert.ok(Math.abs(b[1] - a[1]) >= 3, `BT.709 coefficients change green output: plain=${a.join(",")} bt709=${b.join(",")}`);
+  }
+
+  // CMYKA with associated (premultiplied) alpha
+  {
+    const tif = buildTiff({
+      width: 2, height: 1, photometric: 5, bitsPerSample: [8, 8, 8, 8, 8], samplesPerPixel: 5,
+      extraSamples: [1],
+      samples: [0, 0, 0, 128, 128, 255, 0, 0, 0, 255],
+    });
+    const { meta, payload } = processImage(tif, { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(meta.ok, true, meta.error);
+    closePixels(rgba(payload), [[0, 0, 0, 128], [0, 255, 255, 255]], 2, "cmyka associated alpha");
+  }
+
+  // Planar (PlanarConfiguration=2) TIFFs fall back to generic decode for
+  // processing and report tile_unsupported for streaming tiles.
+  {
+    const samples = [
+      255, 0, 0, 0, 128, 0,
+      0, 255, 0, 0, 0, 255,
+    ];
+    const planarTif = buildTiff({
+      width: 2, height: 2, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+      planar: 2, rowsPerStrip: 1, samples,
+    });
+    const { meta, payload } = processImage(planarTif, { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(meta.ok, true, meta.error);
+    closePixels(rgba(payload), [[255, 0, 0, 255], [0, 128, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]], 2, "planar tiff process");
+    const tileRes = tiles(planarTif, { tileSize: 64, quality: 80 });
+    assert.equal(tileRes.meta.ok, false);
+    assert.equal(tileRes.meta.errorCode, "tile_unsupported");
+    const tileSamples = [];
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) tileSamples.push(10 + x * 20, 20 + y * 20, 30);
+    }
+    const planarTiled = buildTiff({
+      width: 4, height: 4, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+      planar: 2, tileWidth: 4, tileLength: 4, samples: tileSamples,
+    });
+    const pt = processImage(planarTiled, { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(pt.meta.ok, true, pt.meta.error);
+    closePixels(rgba(pt.payload), [
+      [10, 20, 30, 255], [30, 20, 30, 255], [50, 20, 30, 255], [70, 20, 30, 255],
+    ].concat([
+      [10, 40, 30, 255], [30, 40, 30, 255], [50, 40, 30, 255], [70, 40, 30, 255],
+      [10, 60, 30, 255], [30, 60, 30, 255], [50, 60, 30, 255], [70, 60, 30, 255],
+      [10, 80, 30, 255], [30, 80, 30, 255], [50, 80, 30, 255], [70, 80, 30, 255],
+    ]), 2, "planar tiled tiff process");
+    const ptTile = tiles(planarTiled, { tileSize: 64, quality: 80 });
+    assert.equal(ptTile.meta.ok, false);
+    assert.equal(ptTile.meta.errorCode, "tile_unsupported");
+  }
+
+  // 1-bit tiled TIFF fixture (sub-byte samples packed per tile row).
+  {
+    const tif = buildTiff({
+      width: 16, height: 8, photometric: 1, bitsPerSample: [1], samplesPerPixel: 1,
+      tileWidth: 8, tileLength: 8,
+      samples: [
+        1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1,
+        1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+        1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1,
+        1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+      ],
+    });
+    const { meta, payload } = processImage(tif, { mode: "none", format: "webp", noUpscale: true });
+    assert.equal(meta.ok, true, meta.error);
+    assert.equal(meta.width_out, 16);
+    assert.equal(meta.height_out, 8);
+    assert.ok(payload.length === 16 * 8 * 4);
+    const px = rgba(payload);
+    assert.equal(px[0][0] > 200, true, "1-bit white pixel");
+    assert.equal(px[1][0] < 50, true, "1-bit black pixel");
+    const tileRes = tiles(tif, { tileSize: 64, quality: 80 });
+    assert.equal(tileRes.meta.ok, false);
+    assert.equal(tileRes.meta.errorCode, "tile_unsupported");
   }
 
   // WhiteIsZero grayscale inversion (handled inside tiff decoder)
@@ -644,6 +799,79 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   assert.equal(none.meta.ok, false);
   const noneTiff = thumbnail(load("sample_320x240.tif"));
   assert.equal(noneTiff.meta.ok, false);
+
+  // EOI search must be marker-aware: FF D9 inside a COM/APP payload must not
+  // truncate the thumbnail.
+  const comPayload = Buffer.from([0x41, 0x42, 0xff, 0xd9, 0x43]);
+  const comSeg = Buffer.alloc(4 + comPayload.length);
+  comSeg[0] = 0xff;
+  comSeg[1] = 0xfe;
+  comSeg.writeUInt16BE(comPayload.length + 2, 2);
+  comPayload.copy(comSeg, 4);
+  const thumbWithCom = Buffer.concat([thumbJpg.subarray(0, 2), comSeg, thumbJpg.subarray(2)]);
+  const tifCom = buildTiff({
+    width: 4, height: 3, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+    samples: new Array(4 * 3 * 3).fill(180),
+    photoshopThumbJpeg: thumbWithCom,
+  });
+  const rCom = thumbnail(tifCom);
+  assert.equal(rCom.meta.ok, true, rCom.meta.error);
+  assert.equal(rCom.meta.source, "photoshop");
+  assert.equal(Buffer.compare(Buffer.from(rCom.payload), thumbWithCom), 0, "COM segment containing FF D9 preserved");
+
+  // Secondary IFD thumbnails: own orientation, strip display-size check and
+  // Photoshop branch orientation.
+  {
+    const thumb400 = load("orientation1_400x300.jpg");
+    const stripSize = buildTiffWithSecondaryThumb({
+      width: 704, height: 396, orientation: 6, thumbJpeg: thumb400,
+      thumbOrientation: 6, thumbThumbWidth: 400, thumbThumbHeight: 300, thumbSource: "strip",
+    });
+    const rs = thumbnail(stripSize);
+    assert.equal(rs.meta.ok, true, rs.meta.error);
+    assert.equal(rs.meta.source, "ifd");
+    assert.equal(rs.meta.orientation, 6);
+    assert.deepEqual([rs.meta.width, rs.meta.height], [400, 300]);
+    assert.equal(Buffer.compare(Buffer.from(rs.payload), thumb400), 0);
+
+    const ownOrient = buildTiffWithSecondaryThumb({
+      width: 704, height: 800, orientation: 1, thumbJpeg: thumb400,
+      thumbOrientation: 6, thumbThumbWidth: 400, thumbThumbHeight: 300, thumbSource: "strip",
+    });
+    const ro = thumbnail(ownOrient);
+    assert.equal(ro.meta.ok, true, ro.meta.error);
+    assert.equal(ro.meta.orientation, 6, "IFD1 own orientation wins over IFD0=1");
+
+    const noMainOrient = buildTiffWithSecondaryThumb({
+      width: 704, height: 800, orientation: null, thumbJpeg: thumb400,
+      thumbOrientation: 6, thumbThumbWidth: 400, thumbThumbHeight: 300, thumbSource: "strip",
+    });
+    const rn = thumbnail(noMainOrient);
+    assert.equal(rn.meta.ok, true, rn.meta.error);
+    assert.equal(rn.meta.orientation, 6, "IFD1 orientation kept when IFD0 has none");
+
+    const secPs = buildTiffWithSecondaryThumb({
+      width: 704, height: 396, orientation: 1, thumbJpeg: thumbJpg,
+      thumbOrientation: 6, thumbThumbWidth: 300, thumbThumbHeight: 200, thumbSource: "photoshop",
+    });
+    const rp = thumbnail(secPs);
+    assert.equal(rp.meta.ok, true, rp.meta.error);
+    assert.equal(rp.meta.source, "photoshop");
+    assert.equal(rp.meta.orientation, 6, "secondary IFD Photoshop keeps its own orientation");
+  }
+
+  // JPEG EXIF IFD1 orientation must not be overwritten by IFD0's orientation.
+  {
+    const mainJpg = load("small_300x200.jpg");
+    const r1 = thumbnail(buildJpegWithExifThumb(mainJpg, innerThumb, 1, { thumbOrientation: 6 }));
+    assert.equal(r1.meta.ok, true, r1.meta.error);
+    assert.equal(r1.meta.orientation, 6, "JPEG EXIF IFD1 orientation kept over IFD0=1");
+    const r2 = thumbnail(buildJpegWithExifThumb(mainJpg, innerThumb, 1, {
+      omitMainOrientation: true, thumbOrientation: 6,
+    }));
+    assert.equal(r2.meta.ok, true, r2.meta.error);
+    assert.equal(r2.meta.orientation, 6, "JPEG EXIF IFD1 orientation kept when IFD0 has none");
+  }
 }
 
 // --- CMYK ICC color management ---------------------------------------------
@@ -685,6 +913,54 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   const p3 = Array.from(managed16.payload);
   for (let i = 0; i < p2.length; i++) {
     assert.ok(Math.abs(p3[i] - p2[i]) <= 1, "16-bit ICC matches 8-bit at channel " + i);
+  }
+}
+
+// --- grayscale ICC + 16-bit generic/TIFF ICC precision ---------------------
+{
+  const grayIcc = load("gray_g22.icc");
+  const rgbIcc = load("rgb_p3_g22.icc");
+  const opts = { mode: "none", format: "webp", noUpscale: true };
+
+  // Gray ICC profile on an 8-bit and 16-bit grayscale TIFF.
+  const grayBase = { width: 2, height: 1, photometric: 1, bitsPerSample: [8], samplesPerPixel: 1, samples: [32, 255] };
+  const grayPlain = processImage(buildTiff(grayBase), opts);
+  const grayManaged = processImage(buildTiff({ ...grayBase, iccProfile: grayIcc }), opts);
+  assert.equal(grayPlain.meta.ok, true, grayPlain.meta.error);
+  assert.equal(grayManaged.meta.ok, true, grayManaged.meta.error);
+  const gp = Array.from(grayPlain.payload);
+  const gm = Array.from(grayManaged.payload);
+  assert.deepEqual(gp.slice(0, 4), [32, 32, 32, 255], "gray without ICC stays raw");
+  assert.ok(gm[0] === gm[1] && gm[1] === gm[2], "gray ICC keeps neutral channels");
+  assert.ok(Math.abs(gm[0] - gp[0]) >= 3, "gray ICC changes 32-level output: " + gm[0]);
+  assert.deepEqual(gm.slice(4, 8), [255, 255, 255, 255], "gray ICC white stays white");
+
+  const gray16 = processImage(buildTiff({
+    ...grayBase, bitsPerSample: [16], samples: [32 * 257, 255 * 257], iccProfile: grayIcc,
+  }), opts);
+  assert.equal(gray16.meta.ok, true, gray16.meta.error);
+  const g16 = Array.from(gray16.payload);
+  for (let i = 0; i < gm.length; i++) {
+    assert.ok(Math.abs(g16[i] - gm[i]) <= 1, "16-bit gray ICC matches 8-bit channel " + i);
+  }
+
+  // Generic raster PNG path with a wide-gamut RGB ICC profile (8-bit & 16-bit).
+  const pngPlain = processImage(buildSolidRgbPng({ rgb: [200, 60, 30] }), opts);
+  const png8 = processImage(buildSolidRgbPng({ rgb: [200, 60, 30], iccProfile: rgbIcc }), opts);
+  assert.equal(pngPlain.meta.ok, true, pngPlain.meta.error);
+  assert.equal(png8.meta.ok, true, png8.meta.error);
+  const pp = Array.from(pngPlain.payload);
+  const p8 = Array.from(png8.payload);
+  assert.deepEqual(pp.slice(0, 4), [200, 60, 30, 255], "PNG without ICC stays raw");
+  assert.ok(Math.abs(p8[0] - pp[0]) + Math.abs(p8[1] - pp[1]) + Math.abs(p8[2] - pp[2]) >= 3,
+    `RGB ICC changes PNG output: plain=${pp.slice(0, 4)} managed=${p8.slice(0, 4)}`);
+  const png16 = processImage(buildSolidRgbPng({
+    bitDepth: 16, rgb16: [200 * 257, 60 * 257, 30 * 257], iccProfile: rgbIcc,
+  }), opts);
+  assert.equal(png16.meta.ok, true, png16.meta.error);
+  const p16 = Array.from(png16.payload);
+  for (let i = 0; i < p8.length; i++) {
+    assert.ok(Math.abs(p16[i] - p8[i]) <= 1, "16-bit RGB ICC PNG matches 8-bit channel " + i);
   }
 }
 
@@ -763,6 +1039,25 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   assert.equal(rt.meta.tiles.length, 1);
   assert.equal(rt.payload[rt.meta.tiles[0].off], 0xff);
   assert.equal(rt.payload[rt.meta.tiles[0].off + 1], 0xd8);
+
+  // The ROI session path must reproduce the normal decoder's YCCK->sRGB
+  // pixels byte-for-byte when both encode the same tile.
+  const cmykOpts = { tileSize: 1024, quality: 85 };
+  const cmykSess = tilesSessionOpen(cmyk, cmykOpts);
+  assert.equal(cmykSess.meta.ok, true, "CMYK ROI session: " + (cmykSess.meta.error || ""));
+  assert.equal(cmykSess.meta.mode, "baseline-roi");
+  assert.deepEqual([cmykSess.meta.dec_w, cmykSess.meta.dec_h], [900, 600]);
+  assert.equal(cmykSess.meta.retainsInput, true);
+  const cmykRoi = tilesSessionRect(cmykSess.ptr, cmykSess.total, 0, 1, 0, 1);
+  assert.equal(cmykRoi.meta.ok, true, cmykRoi.meta.error);
+  assert.equal(cmykRoi.meta.tiles.length, 1);
+  assert.deepEqual(
+    Buffer.from(cmykRoi.payload),
+    Buffer.from(rt.payload),
+    "CMYK/YCCK ROI pixels match normal decode output"
+  );
+  ex.tiles_reset();
+  ex.dealloc(cmykSess.ptr, cmykSess.total);
 }
 
 // --- persistent lightbox tile bundles --------------------------------------
@@ -815,16 +1110,20 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   assert.equal(png.meta.ok, true, "generic raster tiles: " + (png.meta.error || ""));
   assert.equal(png.meta.format, "tiles");
   assert.equal(png.meta.tiles.length, 1);
+  const pngRange = tilesRange(load("alpha_500x400.png"), { tileSize: 1024, quality: 85 }, 0, 1);
+  assert.equal(pngRange.meta.ok, true, "generic raster range fallback: " + (pngRange.meta.error || ""));
+  assert.equal(pngRange.meta.range_full_bundle, true, "generic raster range is marked as full bundle");
 }
 
-// JPEG tile session API: decode once, request one tile band, reset.
+// JPEG tile session API: decode once, request rectangular tile ranges, reset,
+// reopen; huge JPEGs take the true-1:1 ROI path without a whole-frame decode.
 {
   const jpg = load("landscape_1920x1080.jpg");
   const opts = new TextEncoder().encode(JSON.stringify({ tileSize: 512, quality: 80 }));
   const total = 4 + opts.length + jpg.length;
   const ptr = ex.alloc(total);
   const mem = new Uint8Array(ex.memory.buffer, ptr, total);
-  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, opts.length, true);
+  new DataView(mem.buffer, ptr, 4).setUint32(0, opts.length, true);
   mem.set(opts, 4);
   mem.set(jpg, 4 + opts.length);
   ex.tiles_decode_session(ptr, total);
@@ -834,11 +1133,194 @@ const header = (buf) => buf.subarray(0, 256 * 1024);
   ex.tiles_range(0, 0, 0, 1);
   const band = readResult();
   assert.equal(band.meta.ok, true, "tiles_range ok: " + (band.meta.error || ""));
-  assert.ok(band.meta.tiles.length > 0, "tiles_range returns at least one tile");
+  assert.equal(band.meta.tiles.length, open.meta.cols, "tiles_range returns exactly one tile row");
   assert.ok(band.payload.length > 0, "tiles_range returns payload");
+
+  // Rectangular range returns only the requested tiles.
+  ex.tiles_range_rect(0, 0, 1, 2, 2, 3);
+  const oneTile = readResult();
+  assert.equal(oneTile.meta.ok, true, "tiles_range_rect ok: " + (oneTile.meta.error || ""));
+  assert.equal(oneTile.meta.tiles.length, 1, "rectangular range returns one tile");
+  assert.deepEqual([oneTile.meta.tiles[0].x, oneTile.meta.tiles[0].y], [1024, 512]);
+  assert.deepEqual([oneTile.meta.tiles[0].w, oneTile.meta.tiles[0].h], [512, 512]);
+
+  // Invalid ranges are rejected on an open session.
+  ex.tiles_range(0, 0, open.meta.rows + 5, open.meta.rows + 6);
+  const badRange = readResult();
+  assert.equal(badRange.meta.ok, false);
+  assert.equal(badRange.meta.errorCode, "invalid_range");
+  ex.tiles_range_rect(0, 0, 0, 1, open.meta.cols + 5, open.meta.cols + 6);
+  const badCol = readResult();
+  assert.equal(badCol.meta.ok, false);
+  assert.equal(badCol.meta.errorCode, "invalid_range");
+
+  // After reset, non-empty JPEG input without a session must be rejected
+  // instead of silently decoding all tiles.
+  ex.tiles_reset();
+  ex.tiles_range(ptr, total, 0, 1);
+  const noSession = readResult();
+  assert.equal(noSession.meta.ok, false);
+  assert.equal(noSession.meta.errorCode, "tile_session_required");
+
+  // Session can be reopened with the same input allocation.
+  ex.tiles_decode_session(ptr, total);
+  const reopened = readResult();
+  assert.equal(reopened.meta.ok, true, "tiles_decode_session reopen: " + (reopened.meta.error || ""));
+  ex.tiles_range(0, 0, 0, 1);
+  const band2 = readResult();
+  assert.equal(band2.meta.ok, true, "tiles_range after reopen");
   ex.tiles_reset();
   ex.dealloc(ptr, total);
   console.log("JPEG tile session:", open.meta.cols + "x" + open.meta.rows, "band tiles:", band.meta.tiles.length);
+}
+
+// Huge baseline JPEG ROI session: true 1:1 tiles, only requested rectangle.
+{
+  const huge = load("huge_12000x9000.jpg");
+  const opts = { tileSize: 1024, quality: 85 };
+  const s = tilesSessionOpen(huge, opts);
+  assert.equal(s.meta.ok, true, "huge ROI open: " + (s.meta.error || ""));
+  assert.equal(s.meta.mode, "baseline-roi");
+  assert.equal(s.meta.retainsInput, true);
+  assert.deepEqual([s.meta.dec_w, s.meta.dec_h], [12000, 9000], "huge baseline tiles are true 1:1");
+  assert.deepEqual([s.meta.cols, s.meta.rows], [12, 9]);
+  const r = tilesSessionRect(s.ptr, s.total, 1, 3, 2, 4);
+  assert.equal(r.meta.ok, true, r.meta.error);
+  assert.equal(r.meta.tiles.length, 4, "only the requested 2x2 rectangle is encoded");
+  for (const t of r.meta.tiles) {
+    assert.ok(t.x >= 2048 && t.x < 4096 && t.y >= 1024 && t.y < 3072, "tile stays inside requested rect");
+    assert.equal(t.w, 1024);
+    assert.equal(t.h, 1024);
+  }
+  assert.deepEqual([r.meta.dec_w, r.meta.dec_h], [12000, 9000]);
+  const r2 = tilesSessionRect(s.ptr, s.total, 1, 3, 2, 4);
+  assert.equal(r2.meta.ok, true);
+  assert.deepEqual(Buffer.from(r2.payload), Buffer.from(r.payload), "ROI request is deterministic");
+  const bad = tilesSessionRect(s.ptr, s.total, 0, 1, 99, 100);
+  assert.equal(bad.meta.ok, false);
+  assert.equal(bad.meta.errorCode, "invalid_range");
+  ex.tiles_reset();
+  ex.dealloc(s.ptr, s.total);
+}
+
+// Progressive JPEG ROI session: sparse coefficient decode matches the normal
+// full decoder byte-for-byte for the requested tiles and never builds all tiles.
+{
+  const prog = load("progressive_6000x4000.jpg");
+  const opts = { tileSize: 1024, quality: 85 };
+  const full = tiles(prog, opts);
+  assert.equal(full.meta.ok, true, full.meta.error);
+  assert.equal(full.meta.tiles.length, 24);
+  assert.deepEqual([full.meta.dec_w, full.meta.dec_h], [6000, 4000]);
+  const s = tilesSessionOpen(prog, opts);
+  assert.equal(s.meta.ok, true, "progressive ROI open: " + (s.meta.error || ""));
+  assert.equal(s.meta.mode, "progressive-roi");
+  assert.equal(s.meta.retainsInput, true);
+  assert.deepEqual([s.meta.dec_w, s.meta.dec_h], [6000, 4000]);
+  assert.deepEqual([s.meta.cols, s.meta.rows], [6, 4]);
+  const r = tilesSessionRect(s.ptr, s.total, 1, 3, 2, 4);
+  assert.equal(r.meta.ok, true, r.meta.error);
+  assert.equal(r.meta.tiles.length, 4, "progressive ROI encodes only the requested rect");
+  for (const t of r.meta.tiles) {
+    const rt = full.meta.tiles.find((f) => f.x === t.x && f.y === t.y);
+    assert.ok(rt, "reference tile exists");
+    const got = Buffer.from(r.payload.subarray(t.off, t.off + t.len));
+    const want = Buffer.from(full.payload.subarray(rt.off, rt.off + rt.len));
+    assert.deepEqual(got, want, `progressive ROI tile ${t.x},${t.y} matches normal decode`);
+  }
+  // rows 4..5 clamps to rows=4 -> empty -> invalid
+  const bad = tilesSessionRect(s.ptr, s.total, 4, 5, 0, 1);
+  assert.equal(bad.meta.ok, false);
+  assert.equal(bad.meta.errorCode, "invalid_range");
+  ex.tiles_reset();
+  ex.dealloc(s.ptr, s.total);
+}
+
+// Progressive huge JPEG preview path: small targets use bounded 1/8 DC
+// preview instead of allocating full-frame progressive coefficient buffers.
+{
+  const prog = load("progressive_6000x4000.jpg");
+  const { meta, payload } = processImage(prog, {
+    mode: "fit", width: 600, height: 600, format: "webp", noUpscale: true,
+  });
+  assert.equal(meta.ok, true, meta.error);
+  assert.deepEqual([meta.width_out, meta.height_out], [600, 400]);
+  assert.equal(meta.payload, "rgba");
+  assert.equal(payload.length, 600 * 400 * 4);
+}
+
+// Orientation + ROI session: rotated baseline JPEG scatters raw ROI pixels to
+// the same display-oriented tiles as the normal full path.
+{
+  const base = load("big_6000x4000.jpg");
+  const rot = buildJpegWithExifThumb(base, load("small_300x200.jpg"), 6);
+  const opts = { tileSize: 1024, quality: 85 };
+  const full = tiles(rot, opts);
+  assert.equal(full.meta.ok, true, full.meta.error);
+  assert.deepEqual([full.meta.dec_w, full.meta.dec_h], [4000, 6000]);
+  const s = tilesSessionOpen(rot, opts);
+  assert.equal(s.meta.ok, true, s.meta.error);
+  assert.equal(s.meta.mode, "baseline-roi");
+  assert.deepEqual([s.meta.dec_w, s.meta.dec_h], [4000, 6000]);
+  const r = tilesSessionRect(s.ptr, s.total, 2, 3, 1, 2);
+  assert.equal(r.meta.ok, true, r.meta.error);
+  assert.equal(r.meta.tiles.length, 1);
+  const got = r.meta.tiles[0];
+  const rt = full.meta.tiles.find((t) => t.x === got.x && t.y === got.y);
+  assert.ok(rt, "rotated reference tile exists");
+  assert.deepEqual(
+    Buffer.from(r.payload.subarray(got.off, got.off + got.len)),
+    Buffer.from(full.payload.subarray(rt.off, rt.off + rt.len)),
+    "rotated ROI tile matches normal decode"
+  );
+  ex.tiles_reset();
+  ex.dealloc(s.ptr, s.total);
+}
+
+// TIFF tile band API: streaming range, invalid range, and rotated fallback.
+{
+  const rgb = new Array(64 * 128 * 3).fill(120);
+  const tif = buildTiff({
+    width: 64, height: 128, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+    samples: rgb, rowsPerStrip: 32,
+  });
+  const opts = { tileSize: 64, quality: 80 };
+  const band = tilesRange(tif, opts, 0, 1);
+  assert.equal(band.meta.ok, true, "TIFF range band: " + (band.meta.error || ""));
+  assert.equal(band.meta.format, "tiles");
+  assert.equal(band.meta.tiles.length, 1, "TIFF band only decodes requested tile row");
+  assert.equal(band.meta.range_full_bundle, false);
+  assert.ok(band.payload.length > 0);
+
+  // Invalid ranges are rejected consistently for the streaming TIFF path.
+  const tifNoSession = tilesRange(tif, opts, 1, 1);
+  assert.equal(tifNoSession.meta.ok, false);
+  assert.equal(tifNoSession.meta.errorCode, "invalid_range");
+
+  // Rectangular TIFF range decodes only requested rows/columns.
+  const wide = buildTiff({
+    width: 256, height: 128, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+    samples: new Array(256 * 128 * 3).fill(120), rowsPerStrip: 32,
+  });
+  const rect = tilesRangeRect(wide, opts, 0, 1, 1, 3);
+  assert.equal(rect.meta.ok, true, "TIFF rect range: " + (rect.meta.error || ""));
+  assert.equal(rect.meta.format, "tiles");
+  assert.equal(rect.meta.range_full_bundle, false);
+  assert.equal(rect.meta.tiles.length, 2, "TIFF rect encodes only requested columns");
+  assert.deepEqual(rect.meta.tiles.map((t) => [t.x, t.y, t.w, t.h]), [[64, 0, 64, 64], [128, 0, 64, 64]]);
+  const rectBadCol = tilesRangeRect(wide, opts, 0, 1, 9, 10);
+  assert.equal(rectBadCol.meta.ok, false);
+  assert.equal(rectBadCol.meta.errorCode, "invalid_range");
+
+  // Rotated TIFFs cannot take the banded strip path: full bundle is marked.
+  const rotated = buildTiff({
+    width: 16, height: 32, photometric: 2, bitsPerSample: [8, 8, 8], samplesPerPixel: 3,
+    samples: new Array(16 * 32 * 3).fill(90), orientation: 6,
+  });
+  const full = tilesRange(rotated, opts, 0, 1);
+  assert.equal(full.meta.ok, true, "rotated TIFF range fallback: " + (full.meta.error || ""));
+  assert.equal(full.meta.range_full_bundle, true);
+  assert.equal(full.meta.tiles.length, full.meta.cols * full.meta.rows);
 }
 
 console.log("\nAll core tests passed.");

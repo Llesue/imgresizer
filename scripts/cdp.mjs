@@ -23,7 +23,12 @@ export function assertBuildFresh(root, outputs = ["dist/ImgResizer.html"], opts 
   const repo = root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const sourceFiles = [];
   if (buildScript) sourceFiles.push(path.join(repo, "scripts/build.mjs"));
-  sourceFiles.push(path.join(repo, "Cargo.toml"), path.join(repo, "Cargo.lock"));
+  sourceFiles.push(
+    path.join(repo, "Cargo.toml"),
+    path.join(repo, "Cargo.lock"),
+    path.join(repo, "rust-toolchain.toml"),
+    path.join(repo, "docs/screenshot.png"),
+  );
   const walk = (dir) => {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -50,7 +55,36 @@ export function assertBuildFresh(root, outputs = ["dist/ImgResizer.html"], opts 
   }
 }
 
-const CHROME = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+function findChrome() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const candidates = [];
+  if (process.platform === "win32") {
+    candidates.push(
+      "C:/Program Files/Google/Chrome/Application/chrome.exe",
+      "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+      "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    );
+  } else {
+    candidates.push(
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/snap/bin/chromium",
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+const CHROME = findChrome();
 
 export async function launch({ url = "about:blank", waitMs = 2500, width = 1560, height = 1100, fresh = true, gpu = false, extraFlags = [] } = {}) {
   const port = await freePort();
@@ -67,9 +101,14 @@ export async function launch({ url = "about:blank", waitMs = 2500, width = 1560,
     ...extraFlags,
     "about:blank",
   ], { stdio: "ignore" });
+  let spawnError = null;
+  proc.on("error", (err) => { spawnError = err; });
 
   async function getTarget() {
     for (let i = 0; i < 120; i++) {
+      if (spawnError) {
+        throw new Error(`Failed to launch Chrome at ${CHROME}: ${spawnError.message}`);
+      }
       try {
         const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
         const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
@@ -77,7 +116,7 @@ export async function launch({ url = "about:blank", waitMs = 2500, width = 1560,
       } catch (_) { /* not up yet */ }
       await new Promise((r) => setTimeout(r, 150));
     }
-    throw new Error("Chrome DevTools endpoint not ready");
+    throw new Error("Chrome DevTools endpoint not ready at " + CHROME);
   }
 
   const cleanup = () => {

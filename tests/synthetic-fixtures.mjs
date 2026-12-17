@@ -3,9 +3,20 @@ import zlib from "node:zlib";
 
 const TYPE_SHORT = 3;
 const TYPE_LONG = 4;
+const TYPE_RATIONAL = 5;
+const TYPE_UNDEFINED = 7;
 
 function encodeValues(type, values) {
-  if (type === 7 || type === 1) return Buffer.from(values);
+  if (type === TYPE_UNDEFINED || type === 1) return Buffer.from(values);
+  if (type === TYPE_RATIONAL) {
+    const buf = Buffer.alloc(values.length * 8);
+    for (let i = 0; i < values.length; i++) {
+      const pair = Array.isArray(values[i]) ? values[i] : [values[i], 1];
+      buf.writeUInt32LE(pair[0] >>> 0, i * 8);
+      buf.writeUInt32LE(pair[1] >>> 0, i * 8 + 4);
+    }
+    return buf;
+  }
   const bytes = type === TYPE_SHORT ? 2 : 4;
   const buf = Buffer.alloc(values.length * bytes);
   for (let i = 0; i < values.length; i++) {
@@ -144,6 +155,7 @@ export function buildTiff(opts) {
     sampleBytes = null,
     iccProfile = null,
     photoshopThumbJpeg = null,
+    extraTags = null,
   } = opts;
   const bps = Array.isArray(bitsPerSample) ? bitsPerSample : [bitsPerSample];
   let raw;
@@ -161,8 +173,30 @@ export function buildTiff(opts) {
   }
   const bytesPerSample = Math.ceil(bps[0] / 8);
   const sampleBits = bps[0];
-  if (planar !== 1) throw new Error("buildTiff: planar=2 fixtures are not implemented");
-  const pixelBytes = Math.ceil((samplesPerPixel * sampleBits) / 8);
+  if (![1, 2].includes(planar)) throw new Error("buildTiff: unsupported planar configuration " + planar);
+  const subByte = sampleBits < 8;
+  let bitSamples = samples;
+  if (subByte) {
+    if (sampleBits !== 1 || samplesPerPixel !== 1) {
+      throw new Error("buildTiff: sub-byte fixtures only support 1-bit single-sample images");
+    }
+    if (planar !== 1 || predictor !== 1) {
+      throw new Error("buildTiff: sub-byte planar/predictor fixtures are not implemented");
+    }
+    if (!bitSamples) {
+      if (!sampleBytes) throw new Error("samples required");
+      const rowBytes = Math.ceil(width / 8);
+      const unpacked = new Array(width * height).fill(0);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const byte = sampleBytes[y * rowBytes + (x >> 3)] || 0;
+          unpacked[y * width + x] = (byte >> (7 - (x & 7))) & 1;
+        }
+      }
+      bitSamples = unpacked;
+    }
+  }
+  const pixelBytes = Math.max(1, Math.ceil((samplesPerPixel * sampleBits) / 8));
   const packedRowBytes = Math.ceil((width * samplesPerPixel * sampleBits) / 8);
   const tags = {
     256: [TYPE_LONG, [width]],
@@ -183,28 +217,54 @@ export function buildTiff(opts) {
   if (photoshopThumbJpeg != null) {
     tags[34377] = [7, photoshopThumbBlock(photoshopThumbJpeg, width, height)];
   }
+  if (extraTags) {
+    for (const [tag, spec] of Object.entries(extraTags)) tags[Number(tag)] = spec;
+  }
 
   const chunks = [];
+  const planeCount = planar === 2 ? samplesPerPixel : 1;
+  const samplesPerChunk = planar === 2 ? 1 : samplesPerPixel;
   if (tileWidth && tileLength) {
-    if ((samplesPerPixel * sampleBits) % 8 !== 0) {
-      throw new Error("buildTiff: sub-byte tiled fixtures are not implemented");
-    }
-    for (let ty = 0; ty < Math.ceil(height / tileLength); ty++) {
-      for (let tx = 0; tx < Math.ceil(width / tileWidth); tx++) {
-        let tile = Buffer.alloc(tileWidth * tileLength * pixelBytes);
-        for (let ly = 0; ly < tileLength; ly++) {
-          const gy = ty * tileLength + ly;
-          if (gy >= height) continue;
-          for (let lx = 0; lx < tileWidth; lx++) {
-            const gx = tx * tileWidth + lx;
-            if (gx >= width) continue;
-            const src = (gy * width + gx) * pixelBytes;
-            const dst = (ly * tileWidth + lx) * pixelBytes;
-            raw.copy(tile, dst, src, src + pixelBytes);
+    const tilesAcross = Math.ceil(width / tileWidth);
+    const tilesDown = Math.ceil(height / tileLength);
+    for (let plane = 0; plane < planeCount; plane++) {
+      for (let ty = 0; ty < tilesDown; ty++) {
+        for (let tx = 0; tx < tilesAcross; tx++) {
+          let tile;
+          if (subByte) {
+            const rowBytes = Math.ceil(tileWidth / 8);
+            tile = Buffer.alloc(rowBytes * tileLength);
+            for (let ly = 0; ly < tileLength; ly++) {
+              const gy = ty * tileLength + ly;
+              if (gy >= height) continue;
+              for (let lx = 0; lx < tileWidth; lx++) {
+                const gx = tx * tileWidth + lx;
+                if (gx >= width) continue;
+                if (bitSamples[gy * width + gx] & 1) {
+                  tile[ly * rowBytes + (lx >> 3)] |= 0x80 >> (lx & 7);
+                }
+              }
+            }
+          } else {
+            const sampleBytesPerChunk = samplesPerChunk * bytesPerSample;
+            tile = Buffer.alloc(tileWidth * tileLength * sampleBytesPerChunk);
+            for (let ly = 0; ly < tileLength; ly++) {
+              const gy = ty * tileLength + ly;
+              if (gy >= height) continue;
+              for (let lx = 0; lx < tileWidth; lx++) {
+                const gx = tx * tileWidth + lx;
+                if (gx >= width) continue;
+                const src = (gy * width + gx) * pixelBytes + (planar === 2 ? plane * bytesPerSample : 0);
+                const dst = (ly * tileWidth + lx) * sampleBytesPerChunk;
+                raw.copy(tile, dst, src, src + sampleBytesPerChunk);
+              }
+            }
+            if (predictor === 2) {
+              tile = applyHorizontalPredictor8(tile, tileWidth, samplesPerChunk, bytesPerSample);
+            }
           }
+          chunks.push(compressChunk(tile, compression));
         }
-        if (predictor === 2) tile = applyHorizontalPredictor8(tile, tileWidth, samplesPerPixel, bytesPerSample);
-        chunks.push(compressChunk(tile, compression));
       }
     }
     tags[322] = [TYPE_LONG, [tileWidth]];
@@ -213,11 +273,38 @@ export function buildTiff(opts) {
     tags[325] = [TYPE_LONG, new Array(chunks.length).fill(0)];
   } else {
     const rps = rowsPerStrip || height;
-    for (let y0 = 0; y0 < height; y0 += rps) {
-      const rows = Math.min(rps, height - y0);
-      let chunk = Buffer.from(raw.subarray(y0 * packedRowBytes, (y0 + rows) * packedRowBytes));
-      if (predictor === 2) chunk = applyHorizontalPredictor8(chunk, width, samplesPerPixel, bytesPerSample);
-      chunks.push(compressChunk(chunk, compression));
+    for (let plane = 0; plane < planeCount; plane++) {
+      for (let y0 = 0; y0 < height; y0 += rps) {
+        const rows = Math.min(rps, height - y0);
+        let chunk;
+        if (subByte) {
+          const rowBytes = Math.ceil(width / 8);
+          chunk = Buffer.alloc(rowBytes * rows);
+          for (let row = 0; row < rows; row++) {
+            const gy = y0 + row;
+            for (let x = 0; x < width; x++) {
+              if (bitSamples[gy * width + x] & 1) {
+                chunk[row * rowBytes + (x >> 3)] |= 0x80 >> (x & 7);
+              }
+            }
+          }
+        } else {
+          const chunkRowBytes = width * samplesPerChunk * bytesPerSample;
+          chunk = Buffer.alloc(rows * chunkRowBytes);
+          for (let row = 0; row < rows; row++) {
+            const gy = y0 + row;
+            for (let x = 0; x < width; x++) {
+              const src = (gy * width + x) * pixelBytes + (planar === 2 ? plane * bytesPerSample : 0);
+              const dst = row * chunkRowBytes + x * samplesPerChunk * bytesPerSample;
+              raw.copy(chunk, dst, src, src + samplesPerChunk * bytesPerSample);
+            }
+          }
+          if (predictor === 2) {
+            chunk = applyHorizontalPredictor8(chunk, width, samplesPerChunk, bytesPerSample);
+          }
+        }
+        chunks.push(compressChunk(chunk, compression));
+      }
     }
     tags[278] = [TYPE_LONG, [rps]];
     tags[273] = [TYPE_LONG, new Array(chunks.length).fill(0)];
@@ -269,28 +356,45 @@ export function buildHugeUnsupportedTiff({ width = 15000, height = 8000 } = {}) 
   return assembleTiff(tags, [Buffer.from([0])]);
 }
 
-export function buildJpegWithExifThumb(baseJpeg, thumbJpeg, orientation = 1) {
+function buildIfd(entries, nextOffset) {
+  const buf = Buffer.alloc(2 + entries.length * 12 + 4);
+  buf.writeUInt16LE(entries.length, 0);
+  let pos = 2;
+  for (const entry of entries) {
+    buf.writeUInt16LE(entry.tag, pos);
+    buf.writeUInt16LE(entry.type, pos + 2);
+    buf.writeUInt32LE(entry.count, pos + 4);
+    if (entry.value16 !== undefined) buf.writeUInt16LE(entry.value16 & 0xffff, pos + 8);
+    else buf.writeUInt32LE(entry.value32 >>> 0, pos + 8);
+    pos += 12;
+  }
+  buf.writeUInt32LE(nextOffset >>> 0, pos);
+  return buf;
+}
+
+export function buildJpegWithExifThumb(baseJpeg, thumbJpeg, orientation = 1, opts = {}) {
   if (baseJpeg[0] !== 0xff || baseJpeg[1] !== 0xd8) throw new Error("base JPEG missing SOI");
+  const { thumbOrientation = null, omitMainOrientation = false } = opts;
   const thumb = Buffer.from(thumbJpeg);
-  const ifd0 = Buffer.alloc(18);
-  ifd0.writeUInt16LE(1, 0);
-  ifd0.writeUInt16LE(274, 2);
-  ifd0.writeUInt16LE(3, 4);
-  ifd0.writeUInt32LE(1, 6);
-  ifd0.writeUInt16LE(orientation, 10);
-  ifd0.writeUInt32LE(26, 14);
-  const thumbOffset = 56;
-  const ifd1 = Buffer.alloc(30);
-  ifd1.writeUInt16LE(2, 0);
-  ifd1.writeUInt16LE(513, 2);
-  ifd1.writeUInt16LE(4, 4);
-  ifd1.writeUInt32LE(1, 6);
-  ifd1.writeUInt32LE(thumbOffset, 10);
-  ifd1.writeUInt16LE(514, 14);
-  ifd1.writeUInt16LE(4, 16);
-  ifd1.writeUInt32LE(1, 18);
-  ifd1.writeUInt32LE(thumb.length, 22);
-  ifd1.writeUInt32LE(0, 26);
+  const ifd0Entries = [];
+  if (!omitMainOrientation) {
+    ifd0Entries.push({ tag: 274, type: TYPE_SHORT, count: 1, value16: orientation });
+  }
+  const ifd1Entries = [];
+  if (thumbOrientation != null) {
+    ifd1Entries.push({ tag: 274, type: TYPE_SHORT, count: 1, value16: thumbOrientation });
+  }
+  ifd1Entries.push({ tag: 513, type: TYPE_LONG, count: 1, value32: 0 });
+  ifd1Entries.push({ tag: 514, type: TYPE_LONG, count: 1, value32: thumb.length });
+  const ifd0Size = 2 + ifd0Entries.length * 12 + 4;
+  const ifd1Size = 2 + ifd1Entries.length * 12 + 4;
+  const ifd1Offset = 8 + ifd0Size;
+  const thumbOffset = ifd1Offset + ifd1Size;
+  for (const entry of ifd1Entries) {
+    if (entry.tag === 513) entry.value32 = thumbOffset;
+  }
+  const ifd0 = buildIfd(ifd0Entries, ifd1Offset);
+  const ifd1 = buildIfd(ifd1Entries, 0);
   const header = Buffer.alloc(8);
   header.write("II", 0, "ascii");
   header.writeUInt16LE(42, 2);
@@ -303,6 +407,66 @@ export function buildJpegWithExifThumb(baseJpeg, thumbJpeg, orientation = 1) {
   app1.writeUInt16BE(exif.length + 2, 2);
   exif.copy(app1, 4);
   return Buffer.concat([baseJpeg.subarray(0, 2), app1, baseJpeg.subarray(2)]);
+}
+
+/**
+ * Minimal two-IFD TIFF for embedded-thumbnail extraction tests: IFD0 carries
+ * the main dimensions/orientation and IFD1 carries either a single-strip JPEG
+ * thumbnail or a Photoshop resource block.
+ */
+export function buildTiffWithSecondaryThumb({
+  width,
+  height,
+  orientation = null,
+  thumbJpeg,
+  thumbOrientation = null,
+  thumbThumbWidth = 400,
+  thumbThumbHeight = 300,
+  thumbSource = "strip",
+}) {
+  if (!thumbJpeg) throw new Error("thumbJpeg required");
+  if (!["strip", "photoshop"].includes(thumbSource)) throw new Error("unknown thumbSource " + thumbSource);
+  const block = thumbSource === "photoshop"
+    ? photoshopThumbBlock(thumbJpeg, thumbThumbWidth, thumbThumbHeight)
+    : Buffer.from(thumbJpeg);
+  const ifd0Entries = [
+    { tag: 256, type: TYPE_LONG, count: 1, value32: width },
+    { tag: 257, type: TYPE_LONG, count: 1, value32: height },
+  ];
+  if (orientation != null) {
+    ifd0Entries.push({ tag: 274, type: TYPE_SHORT, count: 1, value16: orientation });
+  }
+  const ifd0Size = 2 + ifd0Entries.length * 12 + 4;
+  const ifd1Offset = 8 + ifd0Size;
+  const ifd1Entries = [
+    { tag: 254, type: TYPE_LONG, count: 1, value32: 1 },
+    { tag: 256, type: TYPE_LONG, count: 1, value32: thumbThumbWidth },
+    { tag: 257, type: TYPE_LONG, count: 1, value32: thumbThumbHeight },
+  ];
+  if (thumbOrientation != null) {
+    ifd1Entries.push({ tag: 274, type: TYPE_SHORT, count: 1, value16: thumbOrientation });
+  }
+  let offsetEntry = null;
+  if (thumbSource === "strip") {
+    offsetEntry = { tag: 273, type: TYPE_LONG, count: 1, value32: 0 };
+    ifd1Entries.push(offsetEntry);
+    ifd1Entries.push({ tag: 279, type: TYPE_LONG, count: 1, value32: block.length });
+  } else {
+    offsetEntry = { tag: 34377, type: TYPE_UNDEFINED, count: block.length, value32: 0 };
+    ifd1Entries.push(offsetEntry);
+  }
+  ifd1Entries.sort((a, b) => a.tag - b.tag);
+  const ifd1Size = 2 + ifd1Entries.length * 12 + 4;
+  const dataOffset = (ifd1Offset + ifd1Size + 1) & ~1;
+  offsetEntry.value32 = dataOffset;
+  const ifd0 = buildIfd(ifd0Entries, ifd1Offset);
+  const ifd1 = buildIfd(ifd1Entries, 0);
+  const header = Buffer.alloc(8);
+  header.write("II", 0, "ascii");
+  header.writeUInt16LE(42, 2);
+  header.writeUInt32LE(8, 4);
+  const pad = Buffer.alloc(dataOffset - (8 + ifd0.length + ifd1.length));
+  return Buffer.concat([header, ifd0, ifd1, pad, block]);
 }
 
 export function buildLongHeaderJpeg(baseJpeg, segments = 5) {
@@ -343,6 +507,42 @@ function pngChunk(type, data) {
   data.copy(out, 8);
   out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
   return out;
+}
+
+/** Build a solid-colour RGB PNG (8/16-bit) with an optional embedded iCCP profile. */
+export function buildSolidRgbPng({
+  width = 2, height = 1, rgb = [64, 128, 192], rgb16 = null, bitDepth = 8, iccProfile = null,
+} = {}) {
+  if (bitDepth !== 8 && bitDepth !== 16) throw new Error("buildSolidRgbPng: bitDepth must be 8 or 16");
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bitDepth;
+  ihdr[9] = 2; // RGB truecolor
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const pixelBytes = bitDepth === 8 ? 3 : 6;
+  const row = Buffer.alloc(1 + width * pixelBytes);
+  row[0] = 0; // filter none
+  for (let x = 0; x < width; x++) {
+    for (let c = 0; c < 3; c++) {
+      if (bitDepth === 8) row[1 + x * 3 + c] = rgb[c] & 0xff;
+      else row.writeUInt16BE(((rgb16 ? rgb16[c] : rgb[c] * 257) & 0xffff), 1 + x * 6 + c * 2);
+    }
+  }
+  const raw = Buffer.alloc(row.length * height);
+  for (let y = 0; y < height; y++) row.copy(raw, y * row.length);
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunks = [pngChunk("IHDR", ihdr)];
+  if (iccProfile) {
+    const compressed = zlib.deflateSync(Buffer.from(iccProfile), { level: 9 });
+    const data = Buffer.concat([Buffer.from("ICC Profile\0", "binary"), Buffer.from([0]), compressed]);
+    chunks.push(pngChunk("iCCP", data));
+  }
+  chunks.push(pngChunk("IDAT", zlib.deflateSync(raw, { level: 9 })));
+  chunks.push(pngChunk("IEND", Buffer.alloc(0)));
+  return Buffer.concat([sig, ...chunks]);
 }
 
 /** Build a solid-colour RGBA PNG (tiny on disk, useful as a large-dimension fixture). */

@@ -5,12 +5,22 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { launch } from "./cdp.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { launch, assertBuildFresh } from "./cdp.mjs";
 
-const dir = process.argv[2] || "tests/fixtures";
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+assertBuildFresh(root);
+const dir = path.resolve(process.argv[2] || path.join(root, "tests/fixtures"));
 const names = fs.readdirSync(dir).filter((n) => /\.(jpe?g|png|webp|bmp|gif|tiff?)$/i.test(n));
 const mtimes = new Map(names.map((n) => [n, Math.round(fs.statSync(path.join(dir, n)).mtimeMs)]));
+const MIME_BY_EXT = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
+  bmp: "image/bmp", gif: "image/gif", tif: "image/tiff", tiff: "image/tiff",
+};
+function mimeFor(name) {
+  const ext = path.extname(name).slice(1).toLowerCase();
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
 const server = http.createServer((req, res) => {
   const name = decodeURIComponent((req.url || "").slice(1));
   if (!names.includes(name)) { res.writeHead(404); res.end(); return; }
@@ -18,14 +28,14 @@ const server = http.createServer((req, res) => {
   const buf = Buffer.alloc(256 * 1024);
   const n = fs.readSync(fd, buf, 0, buf.length, 0);
   fs.closeSync(fd);
-  res.writeHead(200, { "Content-Type": "image/jpeg", "Access-Control-Allow-Origin": "*" });
+  res.writeHead(200, { "Content-Type": mimeFor(name), "Access-Control-Allow-Origin": "*" });
   res.end(buf.subarray(0, n));
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 
 const cdp = await launch({
-  url: pathToFileURL(path.resolve("dist/ImgResizer.html")).href + "?lang=zh-CN",
+  url: pathToFileURL(path.join(root, "dist/ImgResizer.html")).href + "?lang=zh-CN",
   waitMs: 3000, width: 1366, height: 768,
 });
 const ev = (expr) => cdp.evaluate(expr);
@@ -40,19 +50,19 @@ async function waitFor(expr, timeout = 120000, label = expr) {
 }
 
 function installHandles() {
-  const spec = { names: names.map((n) => [n, mtimes.get(n)]), port };
+  const spec = { names: names.map((n) => [n, mtimes.get(n), mimeFor(n)]), port };
   return `(async () => {
     const spec = ${JSON.stringify(spec)};
     await window.__imgresizer.clearThumbCache();
     window.__installMockPicker({ name: ${JSON.stringify(path.basename(dir))}, files: {} });
     const root = window.__mockRoot;
     root.children.clear();
-    for (const [name, mtime] of spec.names) {
+    for (const [name, mtime, type] of spec.names) {
       root.children.set(name, {
         kind: "file", name, lastModified: mtime,
         async getFile() {
           const r = await fetch('http://127.0.0.1:' + spec.port + '/' + encodeURIComponent(name));
-          return new File([await r.arrayBuffer()], name, { type: 'image/jpeg', lastModified: mtime });
+          return new File([await r.arrayBuffer()], name, { type, lastModified: mtime });
         },
         async createWritable() { throw new Error('read-only probe'); },
       });
@@ -70,7 +80,7 @@ function installHandles() {
 
 try {
   await waitFor(`document.documentElement.dataset.wasm === 'ready'`, 25000, "wasm ready");
-  await ev(fs.readFileSync("tests/mock-fs.js", "utf8"));
+  await ev(fs.readFileSync(path.join(root, "tests/mock-fs.js"), "utf8"));
   console.log(`Probing ${names.length} images from ${dir}`);
   await ev(installHandles());
 

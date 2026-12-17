@@ -25,7 +25,7 @@
 4. 勾选要处理的图片，点击「开始处理」。完成后可按列表或缩略图查看结果，在右侧检视窗查看输出预览与 EXIF 信息。
 5. 双击图片打开大图预览：支持滚轮缩放、拖动平移、双击切换 100% / 适应、方向键切换图片、原图 / 输出结果对比，`Esc` 或点击空白处关闭。
 
-首次打开同一文件夹时会命中本地缓存，再次浏览和预览更快；左下角可查看缓存占用并一键清除。
+再次打开同一文件夹时会命中本地缓存，浏览和预览更快；缓存保存在浏览器本地，包含缩略图、预览、图片信息、EXIF 元数据与高清瓦片（EXIF 与高清瓦片约 7 天未使用自动过期，缩略图与图片信息约 90 天），左下角可查看占用并一键清除。
 
 ### 导入导出模式
 
@@ -35,22 +35,6 @@
 2. 设定规则并点击「开始处理并准备导出」。
 3. 完成后下载 ZIP 或通过系统分享面板发送；不会改动原始文件。
 
-
-## 构建与部署
-
-```bash
-# 本地开发构建（有 Rust / wasm32 target 时）
-node scripts/build.mjs
-
-# 强制从 Rust 重新编译 WASM
-BUILD_WASM=1 node scripts/build.mjs
-
-# 配置正式域名（用于 canonical / og:url / sitemap）
-SITE_URL=https://your-domain.example node scripts/build.mjs
-```
-
-部署到 Cloudflare Workers 时，在构建环境变量中设置 `SITE_URL` 为你的正式域名，例如 `https://img.ihtom.com`。
-如果不设置，会使用占位域名 `https://imgresizer.example.com`，这是为了避免 fork 项目继承别人的域名。
 
 ## 行为说明
 

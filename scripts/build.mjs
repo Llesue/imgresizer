@@ -10,9 +10,14 @@ const dist = path.join(root, "dist");
 const wasmPath = path.join(root, "target/wasm32-unknown-unknown/release/imgresizer_core.wasm");
 
 // Canonical origin used in canonical / hreflang / Open Graph / sitemap URLs.
+// Set SITE_URL in the build environment for deployments; the placeholder is
+// only meant for local/offline builds.
 const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
+if (!process.env.SITE_URL) {
+  console.warn("[build] SITE_URL is not set; build-time SEO/sitemap URLs use the placeholder origin https://imgresizer.example.com");
+}
 const SEO = JSON.parse(fs.readFileSync(path.join(web, "seo.json"), "utf8"));
-const APP_VERSION = "0.1.3";
+const APP_VERSION = "0.1.4";
 const LANG_PAGES = [
   { lang: "zh-CN", out: "index.html", pageUrl: `${SITE_URL}/`, forced: true },
   { lang: "en", out: "en/index.html", pageUrl: `${SITE_URL}/en/`, forced: true },
@@ -26,11 +31,21 @@ function runCargo() {
   const env = { ...process.env };
   env.PATH = `${cargoBin}${path.delimiter}${env.PATH || ""}`;
   const args = ["build", "--release", "--locked", "--target", "wasm32-unknown-unknown"];
-  let r = spawnSync(cargoBin ? path.join(cargoBin, "cargo.exe") : "cargo", args, { cwd: root, env, stdio: "inherit" });
-  if (r.error) r = spawnSync("cargo", args, { cwd: root, env, stdio: "inherit" });
-  if (r.error || r.status !== 0) {
-    console.warn("[build] cargo build unavailable/failed; using committed prebuilt WASM instead.");
-    return false;
+  const cargoName = process.platform === "win32" ? "cargo.exe" : "cargo";
+  const localCargo = path.join(cargoBin, cargoName);
+  let r = spawnSync(localCargo, args, { cwd: root, env, stdio: "inherit" });
+  if (r.error) r = spawnSync(cargoName, args, { cwd: root, env, stdio: "inherit" });
+  if (r.error) {
+    if (r.error.code === "ENOENT") {
+      console.warn("[build] cargo not found; using committed prebuilt WASM instead.");
+      return false;
+    }
+    console.error(`[build] failed to start cargo: ${r.error.message}`);
+    process.exit(1);
+  }
+  if (r.status !== 0) {
+    console.error("[build] cargo build failed; refusing to use a stale target WASM.");
+    process.exit(1);
   }
   return true;
 }
@@ -45,7 +60,27 @@ function findPrebuiltWasm() {
   return fs.readFileSync(path.join(dir, names[names.length - 1]));
 }
 const prebuiltWasm = findPrebuiltWasm();
-if (process.env.BUILD_WASM === "1" || process.argv.includes("--build-wasm")) runCargo();
+const skipCargo = process.argv.includes("--skip-cargo") || process.env.SKIP_CARGO === "1";
+// Rebuild WASM by default so Rust edits cannot silently be shipped with a
+// stale target artifact. A missing Rust toolchain (ENOENT) may fall back to
+// the committed prebuilt WASM; a compile failure always aborts the build.
+const cargoOk = skipCargo ? false : runCargo();
+let wasm = null;
+if (skipCargo) {
+  wasm = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : prebuiltWasm;
+} else if (cargoOk) {
+  wasm = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : null;
+  if (!wasm) {
+    console.error("cargo build succeeded but WASM artifact is missing: " + wasmPath);
+    process.exit(1);
+  }
+} else {
+  wasm = prebuiltWasm;
+}
+if (!wasm) {
+  console.error("WASM not found: neither target build nor committed dist/assets/core.*.wasm");
+  process.exit(1);
+}
 function cleanDist(dir) {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -67,11 +102,6 @@ const worker = read(path.join(web, "worker.js"));
 const thumbWorker = read(path.join(web, "thumb-worker.js"));
 const i18n = read(path.join(web, "i18n.js"));
 const app = read(path.join(web, "app.js"));
-const wasm = fs.existsSync(wasmPath) ? fs.readFileSync(wasmPath) : prebuiltWasm;
-if (!wasm) {
-  console.error("WASM not found: neither target build nor committed dist/assets/core.*.wasm");
-  process.exit(1);
-}
 const wasmB64 = wasm.toString("base64");
 
 for (const [name, src] of [["worker.js", worker], ["thumb-worker.js", thumbWorker], ["i18n.js", i18n], ["app.js", app], ["seo.json", JSON.stringify(SEO)]]) {
@@ -271,6 +301,9 @@ const sitemap = [
 ].join("\n");
 fs.writeFileSync(path.join(dist, "sitemap.xml"), sitemap, "utf8");
 fs.writeFileSync(path.join(dist, "robots.txt"), `User-agent: *\nAllow: /\n\nSitemap: ${SITE_URL}/sitemap.xml\n`, "utf8");
+// Test/verification metadata: lets smoke tests derive the origin the build
+// actually used instead of requiring SITE_URL to be passed again.
+fs.writeFileSync(path.join(dist, "build-meta.json"), JSON.stringify({ siteUrl: SITE_URL, version: APP_VERSION }, null, 2) + "\n", "utf8");
 
 const kb = (wasm.length / 1024).toFixed(0);
 console.log(`\nDist: ${path.relative(root, dist)}/`);

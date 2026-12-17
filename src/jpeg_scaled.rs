@@ -2,20 +2,24 @@
 //! high-resolution tile bundles. Avoids decoding 200-300 MP JPEGs at full
 //! resolution when only a preview/base/target output is needed.
 
-use std::io::Cursor;
-
 use image::{DynamicImage, RgbImage};
-use jpeg_decoder::{Decoder, PixelFormat};
+use libjpeg_turbo_rs::{ColorSpace, Decoder, PixelFormat, ScalingFactor};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use serde_json::{json, Value};
 
+use crate::jpeg_roi::RoiJpegSession;
 use crate::tile_bundle::TileBundle;
 use crate::{
     apply_orientation, compute_dims, finalize_image, read_orientation, resize_image, CoreError,
     ProcessOptions, MAX_OUTPUT_PIXELS, MAX_PIXELS,
 };
 
-const MAX_TILE_DECODE_PIXELS: u64 = 64_000_000;
+// Legacy whole-bundle helper budget. The interactive 100% tile path uses
+// `tiles_decode_session` / `jpeg_roi` and has no such resolution cap.
+const MAX_BATCH_BUNDLE_DECODE_PIXELS: u64 = 64_000_000;
+// Full-frame raster sessions are cheap below this size; anything larger uses
+// the on-demand full-resolution ROI session instead of a downscaled decode.
+const MAX_RASTER_TILE_SESSION_PIXELS: u64 = 400_000;
 
 pub fn is_jpeg_magic(input: &[u8]) -> bool {
     input.len() >= 3 && input[0] == 0xFF && input[1] == 0xD8 && input[2] == 0xFF
@@ -26,45 +30,73 @@ pub enum JpegOutcome {
     Fallback,
 }
 
-fn scaled_dim(len: u16, scale: usize) -> u16 {
-    (((len as u32 * scale as u32) - 1) / 8 + 1) as u16
+fn scaled_dim(len: usize, scale: usize) -> u16 {
+    (((len as u64 * scale as u64).saturating_sub(1)) / 8 + 1).min(u16::MAX as u64) as u16
 }
 
 struct RawDecoded {
     img: DynamicImage,
 }
 
+fn choose_scale(full_w: u32, full_h: u32, req_w: u32, req_h: u32) -> ScalingFactor {
+    let fw = full_w.max(1) as usize;
+    let fh = full_h.max(1) as usize;
+    let rw = req_w.clamp(1, full_w.max(1)) as usize;
+    let rh = req_h.clamp(1, full_h.max(1)) as usize;
+    // Largest downscale whose output still covers both requested axes.
+    const FACTORS: [(u32, u32); 4] = [(1, 8), (1, 4), (1, 2), (1, 1)];
+    for (num, den) in FACTORS {
+        if let Ok(sf) = ScalingFactor::try_new(num, den) {
+            if sf.scale_dim(fw) >= rw && sf.scale_dim(fh) >= rh {
+                return sf;
+            }
+        }
+    }
+    ScalingFactor::default()
+}
+
 fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String> {
-    let mut decoder = Decoder::new(Cursor::new(input));
-    decoder.read_info().map_err(|e| e.to_string())?;
-    let info = decoder.info().ok_or_else(|| "缺少 JPEG 信息".to_string())?;
-    let full_w = info.width.max(1);
-    let full_h = info.height.max(1);
-    // `scale` picks the smallest supported DCT scale (1/8, 1/4, 1/2, full)
-    // whose output still covers the requested dimensions.
-    let req_w = req_w.clamp(1, full_w as u32) as u16;
-    let req_h = req_h.clamp(1, full_h as u32) as u16;
-    let (out_w, out_h) = decoder.scale(req_w, req_h).map_err(|e| e.to_string())?;
-    let mut pixels = decoder.decode().map_err(|e| e.to_string())?;
-    // Read ICC AFTER decode: APP2 markers after SOF are only parsed while
-    // decoding entropy-coded data, so calling icc_profile() right after
-    // read_info() silently dropped valid profiles.
-    let icc = decoder.icc_profile();
-    let pixel_format = decoder
-        .info()
-        .map(|i| i.pixel_format)
-        .unwrap_or(info.pixel_format);
+    let mut decoder = Decoder::new(input).map_err(|e| e.to_string())?;
+    let (full_w, full_h) = {
+        let hdr = decoder.header();
+        (hdr.width() as u32, hdr.height() as u32)
+    };
+    if full_w == 0 || full_h == 0 {
+        return Err("缺少 JPEG 信息".into());
+    }
+    let scale = choose_scale(full_w, full_h, req_w, req_h);
+    decoder.set_scale(scale);
+    let is_cmyk = matches!(decoder.jpeg_color_space(), ColorSpace::Cmyk | ColorSpace::Ycck);
+    decoder.set_output_format(if is_cmyk { PixelFormat::Cmyk } else { PixelFormat::Rgb });
+    let image = decoder.decode_image().map_err(|e| e.to_string())?;
+    let out_w = image.width as u32;
+    let out_h = image.height as u32;
+    if out_w == 0 || out_h == 0 {
+        return Err("缺少 JPEG 信息".into());
+    }
     let w = out_w as usize;
     let h = out_h as usize;
+    let icc = image.icc_profile;
     let pixels_len = w.checked_mul(h).ok_or_else(|| "JPEG 像素数溢出".to_string())?;
-    let img = match pixel_format {
-        PixelFormat::RGB24 => {
+    let img = match image.pixel_format {
+        PixelFormat::Rgb => {
+            let mut pixels = image.data;
+            let rgb_len = pixels_len
+                .checked_mul(3)
+                .ok_or_else(|| "JPEG RGB 缓冲过大".to_string())?;
+            if pixels.len() < rgb_len {
+                return Err("JPEG RGB 数据长度不匹配".into());
+            }
+            if pixels.len() > rgb_len {
+                pixels.truncate(rgb_len);
+            }
             rgb_to_srgb(&mut pixels, w, h, icc.as_deref());
-            let buf = RgbImage::from_raw(out_w as u32, out_h as u32, pixels)
+            let buf = RgbImage::from_raw(out_w, out_h, pixels)
                 .ok_or_else(|| "JPEG RGB 数据长度不匹配".to_string())?;
             DynamicImage::ImageRgb8(buf)
         }
-        PixelFormat::L8 => {
+        PixelFormat::Grayscale => {
+            let pixels = image.data;
             if pixels.len() < pixels_len {
                 return Err("JPEG 灰度数据长度不匹配".into());
             }
@@ -77,17 +109,27 @@ fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String
                 dst[1] = g;
                 dst[2] = g;
             }
-            let buf = RgbImage::from_raw(out_w as u32, out_h as u32, rgb)
+            let buf = RgbImage::from_raw(out_w, out_h, rgb)
                 .ok_or_else(|| "JPEG 灰度数据长度不匹配".to_string())?;
             DynamicImage::ImageRgb8(buf)
         }
-        PixelFormat::CMYK32 => {
+        PixelFormat::Cmyk => {
+            let mut pixels = image.data;
             let cmyk_len = pixels_len.checked_mul(4).ok_or_else(|| "JPEG CMYK 缓冲过大".to_string())?;
             if pixels.len() < cmyk_len {
                 return Err("JPEG CMYK 数据长度不匹配".into());
             }
+            if pixels.len() > cmyk_len {
+                pixels.truncate(cmyk_len);
+            }
+            // libjpeg-turbo exposes JPEG CMYK/YCCK samples in JPEG's
+            // complement convention (0 = full ink); our ICC/naive paths use
+            // LittleCMS/TIFF ink convention (0 = no ink, 255 = full ink).
+            for v in &mut pixels {
+                *v = 255 - *v;
+            }
             let rgb = cmyk_to_rgb(&pixels, w, h, icc.as_deref());
-            let buf = RgbImage::from_raw(out_w as u32, out_h as u32, rgb)
+            let buf = RgbImage::from_raw(out_w, out_h, rgb)
                 .ok_or_else(|| "JPEG CMYK 数据长度不匹配".to_string())?;
             DynamicImage::ImageRgb8(buf)
         }
@@ -96,7 +138,7 @@ fn decode_raw(input: &[u8], req_w: u32, req_h: u32) -> Result<RawDecoded, String
     Ok(RawDecoded { img })
 }
 
-fn rgb_to_srgb(pixels: &mut [u8], w: usize, h: usize, icc: Option<&[u8]>) {
+pub(crate) fn rgb_to_srgb(pixels: &mut [u8], w: usize, h: usize, icc: Option<&[u8]>) {
     let Some(profile) = icc else { return };
     let Ok(src) = ColorProfile::new_from_slice(profile) else {
         return;
@@ -130,7 +172,7 @@ fn rgb_to_srgb(pixels: &mut [u8], w: usize, h: usize, icc: Option<&[u8]>) {
     }
 }
 
-fn cmyk_to_rgb(cmyk: &[u8], w: usize, h: usize, icc: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn cmyk_to_rgb(cmyk: &[u8], w: usize, h: usize, icc: Option<&[u8]>) -> Vec<u8> {
     if let Some(profile) = icc {
         if let Ok(src) = ColorProfile::new_from_slice(profile) {
             if src.color_space == DataColorSpace::Cmyk {
@@ -204,12 +246,9 @@ pub fn process_jpeg(
     input: &[u8],
     opts: &ProcessOptions,
 ) -> Result<JpegOutcome, CoreError> {
-    let mut decoder = Decoder::new(Cursor::new(input));
-    if decoder.read_info().is_err() {
-        return Ok(JpegOutcome::Fallback);
-    }
-    let Some(info) = decoder.info() else {
-        return Ok(JpegOutcome::Fallback);
+    let info = match libjpeg_turbo_rs::probe(input) {
+        Ok(v) => v,
+        Err(_) => return Ok(JpegOutcome::Fallback),
     };
     let raw_w = info.width as u32;
     let raw_h = info.height as u32;
@@ -239,17 +278,75 @@ pub fn process_jpeg(
     } else {
         (out_w, out_h)
     };
-    let decoded = match decode_raw(input, req_raw_w, req_raw_h) {
-        Ok(d) => d,
-        Err(e) => {
-            if raw_w as u64 * raw_h as u64 <= MAX_PIXELS {
-                return Ok(JpegOutcome::Fallback);
+    let raw_pixels = raw_w as u64 * raw_h as u64;
+    let big_progressive = info.progressive
+        && !info.arithmetic
+        && !info.lossless
+        && info.precision == 8
+        && raw_pixels > 8_000_000;
+    let mut used_dc_preview = false;
+    let decoded = if big_progressive {
+        // Huge progressive JPEGs would otherwise make libjpeg-turbo-rs
+        // allocate full-frame coefficient buffers (multiple GB for 200-300 MP).
+        // For preview/small targets (up to ~1.5x the 1/8 DC resolution), decode
+        // only DC scans at 1/8 scale; this is exact for full-sampling images
+        // and bounded to a few dozen MB for the rest.
+        let dc_w = (raw_w as u64).div_ceil(8);
+        let dc_h = (raw_h as u64).div_ceil(8);
+        let limit_w = dc_w + dc_w / 2 + 1;
+        let limit_h = dc_h + dc_h / 2 + 1;
+        let covers = req_raw_w as u64 <= dc_w && req_raw_h as u64 <= dc_h;
+        // For >100 MP sources an exact 1/8 preview is still far better than
+        // letting the full-frame coefficient decode exhaust WASM memory; allow
+        // a slightly larger canonical-preview box (e.g. 2048 vs 1500/1772)
+        // and keep the actual preview dimensions without upscaling.
+        let bounded_fallback = raw_pixels > MAX_PIXELS
+            && req_raw_w as u64 <= limit_w
+            && req_raw_h as u64 <= limit_h;
+        if covers || bounded_fallback {
+            match crate::jpeg_roi::progressive_dc_preview(input)? {
+                Some(img) => {
+                    used_dc_preview = true;
+                    RawDecoded { img }
+                }
+                None => match decode_raw(input, req_raw_w, req_raw_h) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if raw_pixels <= MAX_PIXELS {
+                            return Ok(JpegOutcome::Fallback);
+                        }
+                        return Err(CoreError::new(
+                            "decode_failed",
+                            format!("JPEG 解码失败（{e}）"),
+                        )
+                        .with_args(json!({ "detail": e })));
+                    }
+                },
             }
+        } else if raw_pixels > MAX_PIXELS {
             return Err(CoreError::new(
-                "decode_failed",
-                format!("JPEG 解码失败（{e}）"),
-            )
-            .with_args(json!({ "detail": e })));
+                "decode_too_large",
+                "超大渐进式 JPEG 的预览/输出目标过大，请减小目标尺寸",
+            ));
+        } else {
+            match decode_raw(input, req_raw_w, req_raw_h) {
+                Ok(d) => d,
+                Err(_) => return Ok(JpegOutcome::Fallback),
+            }
+        }
+    } else {
+        match decode_raw(input, req_raw_w, req_raw_h) {
+            Ok(d) => d,
+            Err(e) => {
+                if raw_pixels <= MAX_PIXELS {
+                    return Ok(JpegOutcome::Fallback);
+                }
+                return Err(CoreError::new(
+                    "decode_failed",
+                    format!("JPEG 解码失败（{e}）"),
+                )
+                .with_args(json!({ "detail": e })));
+            }
         }
     };
     let mut img = apply_orientation(decoded.img, orientation);
@@ -262,24 +359,32 @@ pub fn process_jpeg(
             format!("JPEG 解码缓冲约 {} MP，超过安全上限，请减小目标尺寸", (dec_pixels as f64 / 1_000_000.0).round() as u64),
         ));
     }
+    let mut final_w = out_w;
+    let mut final_h = out_h;
     if img.width() != out_w || img.height() != out_h {
         // #98: an extreme aspect ratio can make the DCT scale undershoot one
         // axis. For decodable images fall back to the generic path; otherwise
         // clamp to the decoded size rather than upscaling.
         if img.width() < out_w || img.height() < out_h {
-            if raw_w as u64 * raw_h as u64 <= MAX_PIXELS {
+            if used_dc_preview {
+                // Keep the bounded DC preview resolution instead of upscaling
+                // a 1/8 source beyond its real detail.
+                final_w = img.width();
+                final_h = img.height();
+            } else if raw_pixels <= MAX_PIXELS {
                 return Ok(JpegOutcome::Fallback);
-            }
-            let cw = img.width().min(out_w);
-            let ch = img.height().min(out_h);
-            if img.width() != cw || img.height() != ch {
-                img = resize_image(img, cw, ch)?;
+            } else {
+                final_w = img.width().min(out_w);
+                final_h = img.height().min(out_h);
+                if img.width() != final_w || img.height() != final_h {
+                    img = resize_image(img, final_w, final_h)?;
+                }
             }
         } else {
             img = resize_image(img, out_w, out_h)?;
         }
     }
-    let resized = (out_w, out_h) != (in_w, in_h);
+    let resized = (final_w, final_h) != (in_w, in_h);
     let (meta, payload) = finalize_image(
         img,
         "jpeg",
@@ -287,8 +392,8 @@ pub fn process_jpeg(
         opts,
         in_w,
         in_h,
-        out_w,
-        out_h,
+        final_w,
+        final_h,
         resized,
     )?;
     Ok(JpegOutcome::Done { meta, payload })
@@ -301,15 +406,11 @@ struct DecodedForTiles {
 }
 
 fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
-    let mut decoder = Decoder::new(Cursor::new(input));
-    decoder.read_info().map_err(|e| {
+    let info = libjpeg_turbo_rs::probe(input).map_err(|e| {
         let detail = e.to_string();
         CoreError::new("decode_failed", format!("JPEG 解码失败：{detail}"))
             .with_args(json!({ "detail": detail }))
     })?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| CoreError::new("decode_failed", "缺少 JPEG 信息"))?;
     let raw_w = info.width as u32;
     let raw_h = info.height as u32;
     if raw_w == 0 || raw_h == 0 {
@@ -324,7 +425,7 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
     let raw_pixels = raw_w as u64 * raw_h as u64;
     let mut req_raw_w = raw_w;
     let mut req_raw_h = raw_h;
-    if raw_pixels > MAX_TILE_DECODE_PIXELS {
+    if raw_pixels > MAX_BATCH_BUNDLE_DECODE_PIXELS {
         // Pick the largest supported DCT scale whose decoded pixel buffer fits
         // the tile build budget: prefer 1/2, then 1/4, then 1/8.
         let dims_at = |scale: usize| -> (u16, u16) {
@@ -334,7 +435,7 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
         let mut fits = false;
         for &scale in &[4usize, 2, 1] {
             let (sw, sh) = dims_at(scale);
-            if sw as u64 * sh as u64 <= MAX_TILE_DECODE_PIXELS {
+            if sw as u64 * sh as u64 <= MAX_BATCH_BUNDLE_DECODE_PIXELS {
                 chosen = scale;
                 fits = true;
                 break;
@@ -369,13 +470,14 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
         Err(e) => {
             // Arithmetic coding / 16-bit grayscale etc. can fail the DCT path
             // but decode fine through the generic image crate when <=100MP.
+            // Reuse the shared raster path so ICC profiles and orientation are
+            // handled identically to normal processing/tiles.
             if raw_pixels <= MAX_PIXELS {
-                let img = image::load_from_memory(input).map_err(|ge| {
-                    CoreError::new("decode_failed", format!("JPEG 解码失败：{ge}"))
-                        .with_args(json!({ "detail": ge.to_string() }))
+                let decoded = crate::decode_raster_oriented_srgb(input).map_err(|ge| {
+                    CoreError::new(ge.code, format!("JPEG 解码失败：{}", ge.message))
+                        .with_args(ge.args)
                 })?;
-                let img = apply_orientation(img, orientation);
-                return Ok(DecodedForTiles { img, src_w, src_h });
+                return Ok(DecodedForTiles { img: decoded.img, src_w, src_h });
             }
             return Err(CoreError::new("decode_failed", format!("JPEG 解码失败：{e}"))
                 .with_args(json!({ "detail": e })));
@@ -385,10 +487,10 @@ fn decode_for_tiles(input: &[u8]) -> Result<DecodedForTiles, CoreError> {
     Ok(DecodedForTiles { img, src_w, src_h })
 }
 
-/// Build high-resolution display tiles from a JPEG. For very large images we
-/// decode at the largest DCT scale that keeps the decoded buffer bounded
-/// (1/2 for ~200-300 MP) and record the decoded vs source dimensions so the
-/// renderer maps tiles correctly.
+/// Build a complete JPEG tile bundle in one call. This legacy helper keeps
+/// the whole decoded frame in memory and therefore bounds very large frames
+/// with a DCT scale; interactive 100% views use the on-demand 1:1 ROI tile
+/// session (`open_tile_session` / `RoiJpegSession`) instead.
 pub fn jpeg_tiles(
     input: &[u8],
     tile: u32,
@@ -397,6 +499,11 @@ pub fn jpeg_tiles(
     let decoded = decode_for_tiles(input)?;
     TileBundle::from_dynamic_image(decoded.img, decoded.src_w, decoded.src_h, tile, quality)
         .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))
+}
+
+enum JpegTileSessionKind {
+    Raster { img: image::RgbImage },
+    Roi(RoiJpegSession),
 }
 
 struct JpegTileSession {
@@ -408,7 +515,7 @@ struct JpegTileSession {
     quality: u8,
     cols: u32,
     rows: u32,
-    img: image::RgbImage,
+    kind: JpegTileSessionKind,
 }
 
 static mut JPEG_TILE_SESSION: Option<JpegTileSession> = None;
@@ -425,51 +532,100 @@ pub fn has_tile_session() -> bool {
     tile_session_slot().is_some()
 }
 
-/// Decode a JPEG once and keep the display-oriented RGB pixels in WASM memory
-/// so the viewer can request only the tile rows needed for the current viewport.
+/// Prepare a JPEG tile session. Small/medium JPEGs decode once into RGB for
+/// fast raster crops; huge JPEGs keep the compressed stream in the caller's
+/// retained input buffer and decode only requested ROI rectangles at 1:1
+/// source resolution (no whole-frame downscale or 64 MP resolution cap).
 pub fn open_tile_session(input: &[u8], tile: u32, quality: u8) -> Result<Value, CoreError> {
     reset_tile_session();
-    let decoded = decode_for_tiles(input)?;
-    let img = decoded.img.into_rgb8();
-    let dec_w = img.width();
-    let dec_h = img.height();
-    if dec_w == 0 || dec_h == 0 {
+    let info = libjpeg_turbo_rs::probe(input).map_err(|e| {
+        let detail = e.to_string();
+        CoreError::new("decode_failed", format!("JPEG 解码失败：{detail}"))
+            .with_args(json!({ "detail": detail }))
+    })?;
+    let raw_w = info.width as u32;
+    let raw_h = info.height as u32;
+    if raw_w == 0 || raw_h == 0 {
         return Err(CoreError::new("zero_dimensions", "图片尺寸为 0"));
     }
+    let orientation = read_orientation(input);
+    let (src_w, src_h) = if (5..=8).contains(&orientation) {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
     let tile = tile.clamp(64, 2048);
     let quality = quality.clamp(1, 100);
-    let cols = dec_w.div_ceil(tile).max(1);
-    let rows = dec_h.div_ceil(tile).max(1);
+    let raw_pixels = raw_w as u64 * raw_h as u64;
+
+    if raw_pixels <= MAX_RASTER_TILE_SESSION_PIXELS {
+        let decoded = decode_for_tiles(input)?;
+        let img = decoded.img.into_rgb8();
+        let dec_w = img.width();
+        let dec_h = img.height();
+        if dec_w == 0 || dec_h == 0 {
+            return Err(CoreError::new("zero_dimensions", "图片尺寸为 0"));
+        }
+        let cols = dec_w.div_ceil(tile).max(1);
+        let rows = dec_h.div_ceil(tile).max(1);
+        let meta = json!({
+            "ok": true,
+            "format": "tiles",
+            "tile": tile,
+            "src_w": decoded.src_w,
+            "src_h": decoded.src_h,
+            "dec_w": dec_w,
+            "dec_h": dec_h,
+            "cols": cols,
+            "rows": rows,
+            "alpha": false,
+            "codec": "jpeg",
+            "mime": "image/jpeg",
+            "tiles": [],
+            "retainsInput": false,
+            "fullResolution": true,
+            "mode": "raster"
+        });
+        *tile_session_slot() = Some(JpegTileSession {
+            src_w: decoded.src_w,
+            src_h: decoded.src_h,
+            dec_w,
+            dec_h,
+            tile,
+            quality,
+            cols,
+            rows,
+            kind: JpegTileSessionKind::Raster { img },
+        });
+        return Ok(meta);
+    }
+
+    let roi = RoiJpegSession::open(input.as_ptr(), input.len(), input, tile, quality)?;
+    let meta = roi.meta_json();
+    let src_w = meta.get("src_w").and_then(Value::as_u64).unwrap_or(src_w as u64) as u32;
+    let src_h = meta.get("src_h").and_then(Value::as_u64).unwrap_or(src_h as u64) as u32;
+    let cols = meta.get("cols").and_then(Value::as_u64).unwrap_or(1) as u32;
+    let rows = meta.get("rows").and_then(Value::as_u64).unwrap_or(1) as u32;
     *tile_session_slot() = Some(JpegTileSession {
-        src_w: decoded.src_w,
-        src_h: decoded.src_h,
-        dec_w,
-        dec_h,
+        src_w,
+        src_h,
+        dec_w: src_w,
+        dec_h: src_h,
         tile,
         quality,
         cols,
         rows,
-        img,
+        kind: JpegTileSessionKind::Roi(roi),
     });
-    Ok(json!({
-        "ok": true,
-        "format": "tiles",
-        "tile": tile,
-        "src_w": decoded.src_w,
-        "src_h": decoded.src_h,
-        "dec_w": dec_w,
-        "dec_h": dec_h,
-        "cols": cols,
-        "rows": rows,
-        "alpha": false,
-        "codec": "jpeg",
-        "mime": "image/jpeg",
-        "tiles": []
-    }))
+    Ok(meta)
 }
 
-/// Encode only tile rows in `row_range` from the decoded JPEG session.
-pub fn tile_session_range(row_range: Option<(u32, u32)>) -> Result<TileBundle, CoreError> {
+/// Encode tiles intersecting `[ty_start, ty_end)` and `[tx_start, tx_end)`.
+/// Ranges are clamped to the session grid; an empty clamped range is rejected.
+pub fn tile_session_rect(
+    row_range: Option<(u32, u32)>,
+    col_range: Option<(u32, u32)>,
+) -> Result<TileBundle, CoreError> {
     let Some(s) = tile_session_slot().as_ref() else {
         return Err(CoreError::new("tile_session", "瓦片会话尚未打开"));
     };
@@ -477,29 +633,38 @@ pub fn tile_session_range(row_range: Option<(u32, u32)>) -> Result<TileBundle, C
         Some((a, b)) => (a.min(s.rows), b.min(s.rows)),
         None => (0, s.rows),
     };
-    if rb <= ra {
+    let (ca, cb) = match col_range {
+        Some((a, b)) => (a.min(s.cols), b.min(s.cols)),
+        None => (0, s.cols),
+    };
+    if rb <= ra || cb <= ca {
         return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
     }
-    let mut bundle = TileBundle::new(s.src_w, s.src_h, s.dec_w, s.dec_h, s.tile, false);
-    let raw = s.img.as_raw();
-    let stride = s.dec_w as usize * 3;
-    for ty in ra..rb {
-        let y = ty * s.tile;
-        let th = (s.dec_h - y).min(s.tile);
-        for tx in 0..s.cols {
-            let x = tx * s.tile;
-            let tw = (s.dec_w - x).min(s.tile);
-            let mut buf = vec![0u8; tw as usize * th as usize * 3];
-            for row in 0..th as usize {
-                let src = (y as usize + row) * stride + x as usize * 3;
-                let dst = row * tw as usize * 3;
-                buf[dst..dst + tw as usize * 3]
-                    .copy_from_slice(&raw[src..src + tw as usize * 3]);
+    match &s.kind {
+        JpegTileSessionKind::Raster { img } => {
+            let mut bundle = TileBundle::new(s.src_w, s.src_h, s.dec_w, s.dec_h, s.tile, false);
+            let raw = img.as_raw();
+            let stride = s.dec_w as usize * 3;
+            for ty in ra..rb {
+                let y = ty * s.tile;
+                let th = (s.dec_h - y).min(s.tile);
+                for tx in ca..cb {
+                    let x = tx * s.tile;
+                    let tw = (s.dec_w - x).min(s.tile);
+                    let mut buf = vec![0u8; tw as usize * th as usize * 3];
+                    for row in 0..th as usize {
+                        let src = (y as usize + row) * stride + x as usize * 3;
+                        let dst = row * tw as usize * 3;
+                        buf[dst..dst + tw as usize * 3]
+                            .copy_from_slice(&raw[src..src + tw as usize * 3]);
+                    }
+                    bundle
+                        .push_rgb_tile(x, y, tw, th, &buf, s.quality)
+                        .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))?;
+                }
             }
-            bundle
-                .push_rgb_tile(x, y, tw, th, &buf, s.quality)
-                .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))?;
+            Ok(bundle)
         }
+        JpegTileSessionKind::Roi(roi) => roi.render_tiles(ca, ra, cb - 1, rb - 1),
     }
-    Ok(bundle)
 }

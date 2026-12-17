@@ -4,6 +4,8 @@
 
 # Generated test outputs and screenshots
 /tests/out/
+# Downloaded font subsets (only web/fonts.css is committed)
+/web/fonts/
 
 # WorkBuddy local project data
 /.workbuddy-ai/
@@ -11,9 +13,11 @@
 # Local audit notes
 /audit-*.md
 
-# Secrets and local credentials
+# Secrets and local credentials (including Cloudflare Wrangler local vars)
 .env
 .env.*
+.dev.vars
+.dev.vars.*
 *.secret
 *.key
 *.pem

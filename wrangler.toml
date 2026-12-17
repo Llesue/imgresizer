@@ -5,5 +5,7 @@ compatibility_date = "2026-12-16"
 directory = "./dist"
 
 [build]
+# Set SITE_URL (for example https://your-domain.example) in the build
+# environment so canonical/hreflang/OG/sitemap/robots use the real origin.
 command = "node scripts/build.mjs"
 

@@ -137,6 +137,66 @@ async function mouseDrag(x1, y1, x2, y2, steps = 6) {
   }
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x2, y: y2, button: "left", buttons: 0, clickCount: 1 });
 }
+async function lightboxTileRingState() {
+  return await ev(`(async () => {
+    const v = window.__imgresizer.lightboxView;
+    const meta = v.tileMeta;
+    const keys = await new Promise((res) => {
+      const r = indexedDB.open("imgresizer-web");
+      r.onsuccess = () => {
+        const db = r.result;
+        const tx = db.transaction("tiles", "readonly");
+        const q = tx.objectStore("tiles").getAllKeys();
+        q.onsuccess = () => { db.close(); res(q.result || []); };
+        q.onerror = () => { db.close(); res([]); };
+      };
+      r.onerror = () => res([]);
+    });
+    const stored = keys.filter((k) => {
+      const kk = String(k);
+      if (!kk.includes("|t|")) return false;
+      if (v.tileSourceKey && !kk.includes("|" + v.tileSourceKey + "|t|")) return false;
+      return true;
+    }).map((k) => String(k).split("|t|")[1]).sort();
+    if (!meta) return { stored, visible: [], ring: [], expected: [], visibleRange: null };
+    const vp = document.getElementById("lbViewport").getBoundingClientRect();
+    const scale = v.scale || 1;
+    const panX = v.x || 0;
+    const panY = v.y || 0;
+    const imgW = meta.src_w * scale;
+    const imgH = meta.src_h * scale;
+    const left = vp.width / 2 + panX - imgW / 2;
+    const top = vp.height / 2 + panY - imgH / 2;
+    const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+    const u0 = clamp((0 - left) / imgW, 0, 1);
+    const u1 = clamp((vp.width - left) / imgW, 0, 1);
+    const v0 = clamp((0 - top) / imgH, 0, 1);
+    const v1 = clamp((vp.height - top) / imgH, 0, 1);
+    const tile = meta.tile || 1024;
+    const x0 = clamp(Math.floor((u0 * meta.dec_w) / tile), 0, meta.cols - 1);
+    const x1 = clamp(Math.floor(Math.max(0, u1 * meta.dec_w - 0.001) / tile), 0, meta.cols - 1);
+    const y0 = clamp(Math.floor((v0 * meta.dec_h) / tile), 0, meta.rows - 1);
+    const y1 = clamp(Math.floor(Math.max(0, v1 * meta.dec_h - 0.001) / tile), 0, meta.rows - 1);
+    const lx0 = Math.max(0, x0 - 1);
+    const ly0 = Math.max(0, y0 - 1);
+    const lx1 = Math.min(meta.cols - 1, x1 + 1);
+    const ly1 = Math.min(meta.rows - 1, y1 + 1);
+    const visible = [];
+    const ring = [];
+    for (let ty = ly0; ty <= ly1; ty++) {
+      for (let tx = lx0; tx <= lx1; tx++) {
+        const k = tx + "_" + ty;
+        if (tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1) visible.push(k);
+        else ring.push(k);
+      }
+    }
+    visible.sort();
+    ring.sort();
+    const expected = visible.concat(ring).sort();
+    return { stored, visible, ring, expected, visibleRange: { x0, x1, y0, y1 } };
+  })()`);
+}
+
 async function importFixtureFiles(specs) {
   // specs: [[name, base64, mime], ...] — goes through the same importFiles()
   // entry point as the hidden <input type="file"> change event.
@@ -1043,27 +1103,29 @@ try {
     assert.equal(st.selected, 2, "cached inspect results still auto-select readable images");
     assert.equal(st.cardImgs, 2, "cached thumbnails render as images");
 
-    // cross-folder isolation: same name / same size / same mtime in two folders
-    const treeDupA = { name: "dupA", files: { "same.jpg": o6 } };
-    const treeDupB = { name: "dupB", files: { "same.jpg": landscapePadded } };
+    // cross-folder isolation: SAME basename / size / mtime in two distinct
+    // folders (different handle identities, like real File System Access).
+    const treeDupA = { name: "dup", files: { "same.jpg": o6 } };
+    const treeDupB = { name: "dup", files: { "same.jpg": landscapePadded } };
     await ev(`window.__installMockPicker(${JSON.stringify(treeDupA)})`);
     await clickButton("#changeFolderBtn");
-    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'dupA' && a.state.items.length === 1 && a.state.items[0].status !== 'inspecting'; })()`, 25000, "s8 dupA scan");
+    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'dup' && a.state.items.length === 1 && a.state.items[0].status !== 'inspecting'; })()`, 25000, "s8 dupA scan");
     await waitFor(`(() => { const s = window.__imgresizer.state; const im = document.querySelector('#thumbGrid .thumb-img'); return s.items[0].thumbState === 'done' && im && !im.hidden && im.complete && im.naturalWidth > 0; })()`, 12000, "s8 dupA thumb");
-    const dupA = await ev(`(() => { const im = document.querySelector('#thumbGrid .thumb-img'); const it = window.__imgresizer.state.items[0]; return { tw: im.naturalWidth, th: im.naturalHeight, w: it.meta.width, h: it.meta.height, miss: window.__imgresizer.state.thumbMisses, imiss: window.__imgresizer.state.inspectMisses }; })()`);
-    assert.deepEqual([dupA.w, dupA.h], [300, 400], "dupA is portrait 300x400");
-    assert.ok(dupA.th > dupA.tw, "dupA thumbnail must be portrait, got " + dupA.tw + "x" + dupA.th);
+    const dupA = await ev(`(() => { const im = document.querySelector('#thumbGrid .thumb-img'); const it = window.__imgresizer.state.items[0]; return { tw: im.naturalWidth, th: im.naturalHeight, w: it.meta.width, h: it.meta.height, miss: window.__imgresizer.state.thumbMisses, imiss: window.__imgresizer.state.inspectMisses, dirKey: window.__imgresizer.state.dirKey }; })()`);
+    assert.deepEqual([dupA.w, dupA.h], [300, 400], "first dup folder is portrait 300x400");
+    assert.ok(dupA.th > dupA.tw, "first dup thumbnail must be portrait, got " + dupA.tw + "x" + dupA.th);
     assert.equal(dupA.miss, 1);
     assert.equal(dupA.imiss, 1);
     await ev(`window.__installMockPicker(${JSON.stringify(treeDupB)})`);
     await clickButton("#changeFolderBtn");
-    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'dupB' && a.state.items.length === 1 && a.state.items[0].status !== 'inspecting'; })()`, 25000, "s8 dupB scan");
+    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'dup' && a.state.dirKey !== ${JSON.stringify(dupA.dirKey)} && a.state.items.length === 1 && a.state.items[0].status !== 'inspecting'; })()`, 25000, "s8 dupB scan");
     await waitFor(`(() => { const s = window.__imgresizer.state; const im = document.querySelector('#thumbGrid .thumb-img'); return s.items[0].thumbState === 'done' && im && !im.hidden && im.complete && im.naturalWidth > 0; })()`, 12000, "s8 dupB thumb");
-    const dupB = await ev(`(() => { const im = document.querySelector('#thumbGrid .thumb-img'); const it = window.__imgresizer.state.items[0]; return { tw: im.naturalWidth, th: im.naturalHeight, w: it.meta.width, h: it.meta.height, miss: window.__imgresizer.state.thumbMisses, imiss: window.__imgresizer.state.inspectMisses }; })()`);
-    assert.deepEqual([dupB.w, dupB.h], [400, 300], "dupB is landscape 400x300");
-    assert.ok(dupB.tw > dupB.th, "dupB thumbnail must be landscape (no cross-folder cache collision), got " + dupB.tw + "x" + dupB.th);
-    assert.equal(dupB.miss, 2, "dupB thumbnail is a fresh miss");
-    assert.equal(dupB.imiss, 2, "dupB image info is a fresh miss");
+    const dupB = await ev(`(() => { const im = document.querySelector('#thumbGrid .thumb-img'); const it = window.__imgresizer.state.items[0]; return { tw: im.naturalWidth, th: im.naturalHeight, w: it.meta.width, h: it.meta.height, miss: window.__imgresizer.state.thumbMisses, imiss: window.__imgresizer.state.inspectMisses, dirKey: window.__imgresizer.state.dirKey }; })()`);
+    assert.deepEqual([dupB.w, dupB.h], [400, 300], "second same-named folder is landscape 400x300");
+    assert.ok(dupB.tw > dupB.th, "second same-named folder thumbnail must be landscape (no cache collision), got " + dupB.tw + "x" + dupB.th);
+    assert.notEqual(dupB.dirKey, dupA.dirKey, "same-named folders get distinct folder cache keys");
+    assert.equal(dupB.miss, 2, "second same-named folder thumbnail is a fresh miss");
+    assert.equal(dupB.imiss, 2, "second same-named folder image info is a fresh miss");
 
     // mtime invalidation: same folder/name/size, different lastModified -> fresh decode
     const T1 = 1700000000000, T2 = 1700000100000;
@@ -1085,18 +1147,23 @@ try {
     assert.equal(mod2.miss, 4, "mtime change invalidates thumbnail cache");
     assert.equal(mod2.imiss, 4, "mtime change invalidates image-info cache");
 
-    // seed legacy-version + 100-day-idle entries; reload triggers maintenance
+    // seed legacy-version + current-version idle entries; reload triggers maintenance
     await ev(`(async () => {
       const db = await new Promise((res, rej) => { const r = indexedDB.open("imgresizer-web"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const cv = window.__imgresizer.cacheVersions;
       const old = Date.now() - 100 * 24 * 3600 * 1000;
+      const exifIdle = Date.now() - 10 * 24 * 3600 * 1000;
       await new Promise((res, rej) => {
         const tx = db.transaction(["thumbs", "meta", "exif"], "readwrite");
         tx.objectStore("thumbs").put({ key: "legacy-key", blob: new Blob(["x"]), bytes: 1, lastUsed: Date.now() }, "legacy-key");
-        tx.objectStore("thumbs").put({ key: "t3|dir:old|x.jpg|1|1|240", blob: new Blob(["xx"]), bytes: 2, lastUsed: old }, "t3|dir:old|x.jpg|1|1|240");
+        tx.objectStore("thumbs").put({ key: "t0|dir:old|x.jpg|1|1|240", blob: new Blob(["xx"]), bytes: 2, lastUsed: Date.now() }, "t0|dir:old|x.jpg|1|1|240");
+        tx.objectStore("thumbs").put({ key: cv.thumb + "|dir:old|idle.jpg|1|1|240", blob: new Blob(["xx"]), bytes: 2, lastUsed: old }, cv.thumb + "|dir:old|idle.jpg|1|1|240");
         tx.objectStore("meta").put({ key: "old-meta-key", meta: { ok: true }, lastUsed: Date.now() }, "old-meta-key");
-        tx.objectStore("meta").put({ key: "i2|dir:old|x.jpg|1|1", meta: { ok: true }, lastUsed: old }, "i2|dir:old|x.jpg|1|1");
+        tx.objectStore("meta").put({ key: "i0|dir:old|x.jpg|1|1", meta: { ok: true }, lastUsed: Date.now() }, "i0|dir:old|x.jpg|1|1");
+        tx.objectStore("meta").put({ key: cv.meta + "|dir:old|idle.jpg|1|1", meta: { ok: true }, lastUsed: old }, cv.meta + "|dir:old|idle.jpg|1|1");
         tx.objectStore("exif").put({ key: "old-exif-key", data: {}, lastUsed: Date.now() }, "old-exif-key");
-        tx.objectStore("exif").put({ key: "x2|dir:old|x.jpg|1|1|10x10", data: {}, lastUsed: old }, "x2|dir:old|x.jpg|1|1|10x10");
+        tx.objectStore("exif").put({ key: "x0|dir:old|x.jpg|1|1|10x10", data: {}, lastUsed: Date.now() }, "x0|dir:old|x.jpg|1|1|10x10");
+        tx.objectStore("exif").put({ key: cv.exif + "|dir:old|idle.jpg|1|1|10x10", data: {}, lastUsed: exifIdle }, cv.exif + "|dir:old|idle.jpg|1|1|10x10");
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
       });
@@ -1119,10 +1186,11 @@ try {
           g.onerror = () => { if (--pending === 0) res(hits); };
         }
       });
+      const cv = window.__imgresizer.cacheVersions;
       const bad = [
-        ...(await found("thumbs", ["legacy-key", "t3|dir:old|x.jpg|1|1|240"])),
-        ...(await found("meta", ["old-meta-key", "i2|dir:old|x.jpg|1|1"])),
-        ...(await found("exif", ["old-exif-key", "x2|dir:old|x.jpg|1|1|10x10"])),
+        ...(await found("thumbs", ["legacy-key", "t0|dir:old|x.jpg|1|1|240", cv.thumb + "|dir:old|idle.jpg|1|1|240"])),
+        ...(await found("meta", ["old-meta-key", "i0|dir:old|x.jpg|1|1", cv.meta + "|dir:old|idle.jpg|1|1"])),
+        ...(await found("exif", ["old-exif-key", "x0|dir:old|x.jpg|1|1|10x10", cv.exif + "|dir:old|idle.jpg|1|1|10x10"])),
       ];
       db.close();
       return bad;
@@ -1369,20 +1437,23 @@ try {
 
     // Open the 24 MP image: large originals switch to base + tile pipeline
     // (Canvas2D fallback because headless Chrome has no WebGPU adapter).
-    // Delay the base preview briefly to verify the blurred thumbnail placeholder + spinner.
+    // Delay the canonical base preview to verify the blurred thumbnail shows
+    // immediately and the blocking spinner is already cleared (silent refine).
     await ev(`(() => {
       const p = window.__imgresizer.thumbPool;
-      const orig = p.requestPreview.bind(p);
-      window.__restorePreview = () => { p.requestPreview = orig; };
-      p.requestPreview = (...args) => new Promise((resolve, reject) => setTimeout(() => orig(...args).then(resolve, reject), 550));
+      const orig = p.requestCanonical.bind(p);
+      window.__restorePreview = () => { p.requestCanonical = orig; };
+      p.requestCanonical = (...args) => new Promise((resolve, reject) => setTimeout(() => orig(...args).then(resolve, reject), 550));
       return true;
     })()`);
     await ev(`(() => { const it = window.__imgresizer.state.items.find(i => i.name === 'big_6000x4000.jpg'); window.__imgresizer.openLightbox(it.id); })()`);
-    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !document.getElementById('lightbox').hidden && v.placeholderBlur && v.canvasVisible && v.baseLoading && !document.getElementById('lbSpinner').hidden; })()`, 10000, "s12 blurred lightbox placeholder");
-    const blurPlaceholder = await ev(`(() => { const v = window.__imgresizer.lightboxView; return { placeholderBlur: v.placeholderBlur, baseLoading: v.baseLoading, canvasVisible: v.canvasVisible }; })()`);
+    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !document.getElementById('lightbox').hidden && v.placeholderBlur && v.canvasVisible && v.baseLoading && !document.getElementById('lbSpinner').hidden; })()`, 10000, "s12 blurred lightbox placeholder with 显影中");
+    const blurPlaceholder = await ev(`(() => { const v = window.__imgresizer.lightboxView; return { placeholderBlur: v.placeholderBlur, baseLoading: v.baseLoading, canvasVisible: v.canvasVisible, spinnerHidden: document.getElementById('lbSpinner').hidden, spinnerText: document.getElementById('lbSpinner').textContent.trim() }; })()`);
     results.s12BlurPlaceholder = blurPlaceholder;
     assert.equal(blurPlaceholder.placeholderBlur, true, "blurred thumbnail shown while base loads");
-    assert.equal(blurPlaceholder.baseLoading, true, "base loading spinner active");
+    assert.equal(blurPlaceholder.baseLoading, true, "blocking 显影中 stays visible while base is still decoding");
+    assert.equal(blurPlaceholder.spinnerHidden, false, "显影中 spinner remains visible over the blurred placeholder");
+    assert.match(blurPlaceholder.spinnerText, /显影中/);
     await ev(`window.__restorePreview()`);
     await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !document.getElementById('lightbox').hidden && v.tileMode && !v.baseFull && v.canvasVisible && v.baseW === 2048 && v.tileSourceKey.length > 0 && !v.placeholderBlur && document.getElementById('lbSpinner').hidden; })()`, 30000, "s12 lightbox base");
     assert.equal(await ev(`window.__imgresizer.lightboxView.baseLoading`), false);
@@ -1458,6 +1529,12 @@ try {
     assert.ok(tileView.bench.includes("tile-band"), "bench logging records JPEG tile bands");
     assert.ok(tileView.bench.includes("tile-decode"), "bench logging records tile decode");
     const s12JpegKeys = tileView.tileKeys;
+    const s12Ring = await lightboxTileRingState();
+    results.s12Ring = s12Ring;
+    assert.ok(s12Ring.visible.length >= 1, "100% viewport has visible tiles");
+    assert.ok(s12Ring.ring.length >= 1, "100% viewport has a surrounding ring");
+    assert.deepEqual(s12Ring.stored, s12Ring.expected,
+      "100% stores exactly viewport + one surrounding tile ring (not full-width rows): " + JSON.stringify(s12Ring));
     assert.ok(tileView.px[3] > 200, "canvas rendered visible pixels");
     assert.ok(tileView.px[2] > tileView.px[0] + 40, "blue fixture rendered through tiles: " + tileView.px.join(","));
 
@@ -1540,16 +1617,21 @@ try {
     assert.deepEqual([proc.png.meta.width_out, proc.png.meta.height_out], [492, 400]);
     assert.equal(proc.png.name, "large_solid_3200x2600_400.png");
 
-    // Tile maintenance prunes legacy + idle entries; manual clear wipes all stores.
+    // Tile maintenance prunes legacy-version + current-version idle entries;
+    // manual clear wipes all stores.
+    const maintTileCount = await ev(`window.__imgresizer.cacheStats.tileCount`);
     await ev(`(async () => {
       const db = await new Promise((res, rej) => { const r = indexedDB.open("imgresizer-web"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const cv = window.__imgresizer.cacheVersions;
       const old = Date.now() - 100 * 24 * 3600 * 1000;
+      const legacyKey = "tile|legacyver|dir:old|x.jpg|t|0_0";
+      const idleKey = "tile|" + cv.tile + "|dir:old|idle.jpg|t|0_0";
       await new Promise((res, rej) => {
         const tx = db.transaction(["tiles", "tileIndex"], "readwrite");
-        tx.objectStore("tiles").put({ key: "tile|h0|dir:old|x.jpg|t|0_0", blob: new Blob(["x"]), bytes: 1 }, "tile|h0|dir:old|x.jpg|t|0_0");
-        tx.objectStore("tileIndex").put({ key: "tile|h0|dir:old|x.jpg|t|0_0", bytes: 1, kind: "tile", lastUsed: Date.now() }, "tile|h0|dir:old|x.jpg|t|0_0");
-        tx.objectStore("tiles").put({ key: "tile|h1|dir:old|idle.jpg|t|0_0", blob: new Blob(["xx"]), bytes: 2 }, "tile|h1|dir:old|idle.jpg|t|0_0");
-        tx.objectStore("tileIndex").put({ key: "tile|h1|dir:old|idle.jpg|t|0_0", bytes: 2, kind: "tile", lastUsed: old }, "tile|h1|dir:old|idle.jpg|t|0_0");
+        tx.objectStore("tiles").put({ key: legacyKey, blob: new Blob(["x"]), bytes: 1 }, legacyKey);
+        tx.objectStore("tileIndex").put({ key: legacyKey, bytes: 1, kind: "tile", lastUsed: Date.now() }, legacyKey);
+        tx.objectStore("tiles").put({ key: idleKey, blob: new Blob(["xx"]), bytes: 2 }, idleKey);
+        tx.objectStore("tileIndex").put({ key: idleKey, bytes: 2, kind: "tile", lastUsed: old }, idleKey);
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
       });
@@ -1564,9 +1646,9 @@ try {
       db.close();
       return { keys, idx, stats: window.__imgresizer.cacheStats };
     })()`);
-    assert.equal(pruneCheck.keys.some((k) => String(k).includes("|h0|") || String(k).includes("dir:old")), false, "legacy/idle tile entries pruned");
-    assert.equal(pruneCheck.idx.some((k) => String(k).includes("|h0|") || String(k).includes("dir:old")), false);
-    assert.equal(pruneCheck.stats.tileCount, s12JpegKeys + 12, "viewport JPEG tiles + 12 PNG tiles kept");
+    assert.equal(pruneCheck.keys.some((k) => String(k).includes("legacyver") || String(k).includes("dir:old")), false, "legacy/idle tile entries pruned");
+    assert.equal(pruneCheck.idx.some((k) => String(k).includes("legacyver") || String(k).includes("dir:old")), false);
+    assert.equal(pruneCheck.stats.tileCount, maintTileCount, "all live viewport/ring JPEG tiles + 12 PNG tiles kept");
     await ev(`window.__imgresizer.clearThumbCache()`);
     await waitFor(`(() => { const s = window.__imgresizer.cacheStats; return s.tileCount === 0 && s.tileBytes === 0 && s.count === 0 && s.metaCount === 0; })()`, 5000, "s12 clear cache");
     const emptied = await ev(`(async () => {
@@ -1595,8 +1677,30 @@ try {
     await clickButton("#pickBtn");
     await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'bigtiff' && a.state.items.length === 1 && a.state.items[0].status !== 'inspecting'; })()`, 30000, "s13 scan");
     await waitFor(`window.__imgresizer.state.items[0].thumbState === 'done'`, 30000, "s13 thumb");
+    // The huge TIFF thumbnail decode also produced the shared canonical base
+    // preview; opening the lightbox must not launch another full canonical decode.
+    const s13Pre = await ev(`(async () => {
+      const keys = await new Promise((res) => {
+        const r = indexedDB.open("imgresizer-web");
+        r.onsuccess = () => {
+          const db = r.result;
+          const tx = db.transaction("tiles", "readonly");
+          const q = tx.objectStore("tiles").getAllKeys();
+          q.onsuccess = () => { db.close(); res(q.result || []); };
+          q.onerror = () => { db.close(); res([]); };
+        };
+        r.onerror = () => res([]);
+      });
+      return {
+        baseKeys: keys.filter((k) => String(k).includes("|base|")),
+        canonicalJobs: window.__imgresizer.bench.filter((e) => e.kind === "worker-canonical").length,
+      };
+    })()`);
+    assert.ok(s13Pre.baseKeys.length >= 1, "TIFF thumbnail produced shared canonical base preview");
     await ev(`window.__imgresizer.openLightbox(window.__imgresizer.state.items[0].id)`);
     await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return v.tileMode && v.canvasVisible && !v.placeholderBlur && document.getElementById('lbSpinner').hidden; })()`, 30000, "s13 base");
+    const s13Canon = await ev(`window.__imgresizer.bench.filter((e) => e.kind === "worker-canonical").length`);
+    assert.equal(s13Canon, s13Pre.canonicalJobs, "lightbox reuses canonical TIFF preview without a second full decode");
     await clickButton("#lbZoom100");
     try {
       await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 7 && v.tileMeta.rows === 19 && v.tileMemory >= 4 && !v.tileLoading && v.tileStrength > 0.99; })()`, 30000, "s13 band tiles visible");
@@ -1625,6 +1729,10 @@ try {
     assert.ok(s13.bands > 0, "TIFF tiles loaded through viewport band requests");
     assert.equal(s13.builds, 0, "huge TIFF does not eagerly build the full bundle");
     assert.ok(s13.tileKeys > 0 && s13.tileKeys < 133, "only needed tile rows are generated first: " + s13.tileKeys);
+    const s13Ring = await lightboxTileRingState();
+    results.s13Ring = s13Ring;
+    assert.deepEqual(s13Ring.stored, s13Ring.expected,
+      "huge TIFF 100% stores exactly viewport + one tile ring (not full-width rows): " + JSON.stringify(s13Ring));
     // Drag upward to reveal new tile rows; the session should load just the new band.
     const geo = await ev(`(() => { const r = lbViewport.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
     await mouseDrag(geo.x, geo.y, geo.x, geo.y - 700, 10);
@@ -1645,6 +1753,13 @@ try {
     await waitFor(`!window.__imgresizer.lightboxView.tileLoading`, 15000, "s13 pan band settled");
     const afterPan = await ev(`window.__imgresizer.bench.filter((e) => e.kind === "tile-band").length`);
     assert.ok(afterPan > s13.bands, "dragging requests additional tile bands on demand");
+    const s13AfterRing = await lightboxTileRingState();
+    results.s13AfterRing = s13AfterRing;
+    assert.notDeepEqual(s13AfterRing.ring, s13Ring.ring, "panning exposes a new surrounding ring");
+    for (const k of s13AfterRing.ring) {
+      assert.ok(s13AfterRing.stored.includes(k), "panning loads newly exposed ring tile " + k);
+    }
+    assert.ok(s13AfterRing.stored.length < 133, "panning still avoids generating the whole TIFF tile bundle");
     // A11y: focus stays trapped in the dialog, and browser shortcuts with
     // Ctrl/Meta are not swallowed by the lightbox key handler.
     const a11y = await ev(`(() => {
@@ -1666,6 +1781,176 @@ try {
     await sleep(60);
     await ev(`window.__imgresizer.clearThumbCache()`);
     console.log("Scenario 13 passed");
+  }
+
+  // =============================================================== Scenario 15
+  // Huge JPEG 100%: true 1:1 tiles (no 64 MP downscale), viewport + one ring
+  // only, and on-demand incremental loading while panning.
+  {
+    await cdp.reload(1600);
+    await waitFor(`document.documentElement.dataset.wasm === 'ready'`, 20000, "s15 reload");
+    await clickButton("#resetBtn");
+    await ev(`window.__imgresizer.clearThumbCache()`);
+    await cdp.evaluate(fs.readFileSync(path.join(root, "tests/mock-fs.js"), "utf8"));
+    const tree = {
+      name: "hugejpeg",
+      files: {
+        "huge_12000x9000.jpg": b64("huge_12000x9000.jpg"),
+        "progressive_6000x4000.jpg": b64("progressive_6000x4000.jpg"),
+      },
+    };
+    await ev(`window.__installMockPicker(${JSON.stringify(tree)})`);
+    await clickButton("#pickBtn");
+    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'hugejpeg' && a.state.items.length === 2 && a.state.items.every(i => i.status !== 'inspecting'); })()`, 40000, "s15 scan");
+    await waitFor(`window.__imgresizer.state.items.every(i => i.thumbState === 'done')`, 45000, "s15 thumbs");
+
+    // 108 MP baseline JPEG: old path downscaled tiles to 6000x4500 (1/2 DCT);
+    // the ROI session must render true 1:1 12000x9000 and store only the ring.
+    await ev(`(() => { const it = window.__imgresizer.state.items.find(i => i.name === 'huge_12000x9000.jpg'); window.__imgresizer.openLightbox(it.id); })()`);
+    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !document.getElementById('lightbox').hidden && v.tileMode && v.canvasVisible && !v.placeholderBlur && v.baseW === 2048 && document.getElementById('lbSpinner').hidden; })()`, 30000, "s15 huge base");
+    await clickButton("#lbZoom100");
+    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 12 && v.tileMeta.rows === 9 && v.tileMeta.dec_w === 12000 && v.tileMeta.dec_h === 9000 && v.tileMemory >= 2 && !v.tileLoading && v.bandPending === 0; })()`, 60000, "s15 huge 100% true-1:1 ring tiles");
+    const s15Huge = await lightboxTileRingState();
+    results.s15Huge = { meta: await ev(`window.__imgresizer.lightboxView.tileMeta`), ring: s15Huge };
+    assert.deepEqual(s15Huge.stored, s15Huge.expected,
+      "huge JPEG 100% stores exactly viewport + one tile ring: " + JSON.stringify(s15Huge));
+    assert.ok(s15Huge.stored.length <= 24, "huge JPEG does not generate all 108 tiles: " + s15Huge.stored.length);
+
+    // Panning loads newly exposed ring tiles on demand without regenerating
+    // the old stripe or the whole image.
+    const bandsBefore = await ev(`window.__imgresizer.bench.filter((e) => e.kind === "tile-band").length`);
+    const geo = await ev(`(() => { const r = document.getElementById('lbViewport').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    await mouseDrag(geo.x, geo.y, geo.x + 900, geo.y, 10);
+    await waitFor(`(async () => {
+      const v = window.__imgresizer.lightboxView;
+      if (v.tileLoading || v.bandPending > 0) return false;
+      return true;
+    })()`, 15000, "s15 pan settle");
+    await waitFor(`(() => window.__imgresizer.bench.filter((e) => e.kind === "tile-band").length > ${bandsBefore})()`, 15000, "s15 pan requests new rect");
+    await sleep(120);
+    const s15Pan = await lightboxTileRingState();
+    results.s15HugePan = s15Pan;
+    assert.notDeepEqual(s15Pan.ring, s15Huge.ring, "panning shifts the surrounding tile ring");
+    for (const k of s15Pan.ring) {
+      assert.ok(s15Pan.stored.includes(k), "newly exposed ring tile loaded on demand: " + k);
+    }
+    const allowed = new Set(s15Huge.expected.concat(s15Pan.expected));
+    for (const k of s15Pan.stored) {
+      assert.ok(allowed.has(k), "panning only keeps old+new ring tiles: " + k);
+    }
+    assert.ok(s15Pan.stored.length < 108, "panning never falls back to full-width rows / whole image");
+    await clickButton("#lbClose");
+    await waitFor(`document.getElementById('lightbox').hidden`, 3000, "s15 close");
+
+    // Progressive 24 MP JPEG uses the sparse ROI path in the browser worker.
+    await ev(`(() => { const it = window.__imgresizer.state.items.find(i => i.name === 'progressive_6000x4000.jpg'); window.__imgresizer.openLightbox(it.id); })()`);
+    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !document.getElementById('lightbox').hidden && v.tileMode && v.canvasVisible && !v.placeholderBlur && document.getElementById('lbSpinner').hidden; })()`, 30000, "s15 prog base");
+    await clickButton("#lbZoom100");
+    await waitFor(`(() => { const v = window.__imgresizer.lightboxView; return !!v.tileMeta && v.tileMeta.cols === 6 && v.tileMeta.rows === 4 && v.tileMeta.dec_w === 6000 && v.tileMeta.dec_h === 4000 && v.tileMemory >= 4 && !v.tileLoading && v.bandPending === 0; })()`, 60000, "s15 progressive 100% ring tiles");
+    const s15Prog = await lightboxTileRingState();
+    results.s15Prog = { meta: await ev(`window.__imgresizer.lightboxView.tileMeta`), ring: s15Prog };
+    assert.deepEqual(s15Prog.stored, s15Prog.expected,
+      "progressive JPEG 100% stores exactly viewport + one tile ring: " + JSON.stringify(s15Prog));
+    assert.ok(s15Prog.stored.length <= 24, "progressive JPEG does not generate all 24 tiles");
+    await clickButton("#lbClose");
+    await waitFor(`document.getElementById('lightbox').hidden`, 3000, "s15 prog close");
+    await clickButton("#resetBtn");
+    await sleep(60);
+    await ev(`window.__imgresizer.clearThumbCache()`);
+    console.log("Scenario 15 passed");
+  }
+
+  // ============================================================== Scenario 14
+  // Narrow 320px viewport + English copy, mid-width 761-840 switch, mobile
+  // list view, and Spanish layout smoke checks.
+  {
+    const nav = async (url) => {
+      await cdp.send("Page.navigate", { url });
+      await sleep(500);
+      await waitFor(`(() => { const d = document.documentElement; return !!(d && d.dataset && d.dataset.appReady === '1' && d.dataset.wasm === 'ready'); })()`, 25000, "s14 navigate " + url);
+      await sleep(250);
+    };
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 2, mobile: true });
+    await nav(URL_APP.replace("lang=zh-CN", "lang=en"));
+    let r = await ev(`({
+      scrollW: document.documentElement.scrollWidth,
+      innerW: innerWidth,
+      start: document.getElementById('startLabel').textContent,
+      barVisible: !document.getElementById('mobileBar').hidden,
+    })`);
+    assert.equal(r.start, "Start processing");
+    assert.ok(r.scrollW <= r.innerW + 1, "320px en empty layout has no horizontal overflow (" + r.scrollW + " > " + r.innerW + ")");
+    await cdp.evaluate(fs.readFileSync(path.join(root, "tests/mock-fs.js"), "utf8"));
+    await ev(`window.__installMockPicker(${JSON.stringify({ name: "shots", files: {
+      "small_300x200.jpg": b64("small_300x200.jpg"),
+      "orientation6_400x300.jpg": b64("orientation6_400x300.jpg"),
+    } })})`);
+    await clickButton("#pickBtn");
+    await waitFor(`(() => { const a = window.__imgresizer; return a.state.status === 'ready' && a.state.dirName === 'shots' && a.state.items.length === 2 && a.state.items.every(i => i.status !== 'inspecting'); })()`, 20000, "s14 scan");
+    await waitFor(`window.__imgresizer.state.items.every(i => i.thumbState === 'done')`, 12000, "s14 thumbs");
+    await sleep(250);
+    r = await ev(`(() => {
+      const act = document.querySelector('.stage-actions');
+      const rect = act ? act.getBoundingClientRect() : null;
+      return {
+        scrollW: document.documentElement.scrollWidth,
+        innerW: innerWidth,
+        actRight: rect ? Math.round(rect.right) : 0,
+        actLeft: rect ? Math.round(rect.left) : 0,
+        actWrapped: act ? act.getBoundingClientRect().height > 40 : false,
+        viewVisible: !document.getElementById('viewSeg').hidden,
+        rescan: !document.getElementById('rescanBtn').hidden,
+        changeFolder: !document.getElementById('changeFolderBtn').hidden,
+      };
+    })()`);
+    assert.equal(r.viewVisible && r.rescan && r.changeFolder, true, "s14 stage controls visible");
+    assert.ok(r.scrollW <= r.innerW + 1, "320px en folder toolbar does not overflow horizontally (" + r.scrollW + " > " + r.innerW + ")");
+    assert.ok(r.actLeft >= -1 && r.actRight <= r.innerW + 1, "320px en stage actions fit viewport: " + JSON.stringify(r));
+    // Mobile list view must also fit without horizontal overflow.
+    await clickButton('#viewSeg button[data-view="list"]');
+    await waitFor(`!document.getElementById('tableWrap').hidden && document.querySelectorAll('#fileRows tr').length === 2`, 5000, "s14 list view");
+    await sleep(200);
+    r = await ev(`({ scrollW: document.documentElement.scrollWidth, innerW: innerWidth, rows: document.querySelectorAll('#fileRows tr').length })`);
+    assert.equal(r.rows, 2);
+    assert.ok(r.scrollW <= r.innerW + 1, "320px en list view has no horizontal overflow");
+    await cdp.screenshot(path.join(outDir, "s14-320-list.png"));
+
+    // Mid-width 800px: mobile bar appears, desktop inspector column is hidden.
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+    r = await ev(`({
+      scrollW: document.documentElement.scrollWidth,
+      innerW: innerWidth,
+      barHidden: document.getElementById('mobileBar').hidden,
+      inspectorOpen: document.getElementById('inspectorPanel').classList.contains('is-open'),
+      inspectorVis: getComputedStyle(document.getElementById('inspectorPanel')).visibility,
+    })`);
+    assert.equal(r.barHidden, false, "800px shows mobile bar");
+    assert.equal(r.inspectorOpen, false, "800px inspector starts closed");
+    assert.equal(r.inspectorVis, "hidden", "800px collapsed inspector is off-canvas");
+    assert.ok(r.scrollW <= r.innerW + 1, "800px layout has no horizontal overflow");
+
+    // Spanish at 320px: hero/empty layout and settings sheet fit.
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 2, mobile: true });
+    await nav(URL_APP.replace("lang=zh-CN", "lang=es"));
+    r = await ev(`({
+      lang: document.documentElement.lang,
+      start: document.getElementById('startLabel').textContent,
+      scrollW: document.documentElement.scrollWidth,
+      innerW: innerWidth,
+    })`);
+    assert.equal(r.lang, "es");
+    assert.equal(r.start, "Iniciar procesamiento");
+    assert.ok(r.scrollW <= r.innerW + 1, "320px es empty layout has no horizontal overflow");
+    await clickButton("#mobileSettingsBtn");
+    await waitFor(`document.getElementById('settingsPanel').classList.contains('is-open')`, 3000, "s14 es settings sheet");
+    await sleep(300);
+    r = await ev(`(() => { const p = document.getElementById('settingsPanel').getBoundingClientRect(); return { left: p.left, right: p.right, innerW: innerWidth, scrollW: document.documentElement.scrollWidth }; })()`);
+    assert.ok(r.left >= -1 && r.right <= r.innerW + 1, "320px es settings sheet fits viewport: " + JSON.stringify(r));
+    await cdp.screenshot(path.join(outDir, "s14-320-es-settings.png"));
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await nav(URL_APP);
+    console.log("Scenario 14 passed");
   }
 
   // =============================================================== Saved-settings default view

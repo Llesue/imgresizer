@@ -144,7 +144,7 @@
     "适合手机、平板与无法写入目录的浏览器：导入 → 处理 → 导出 ZIP 或分享，不改动原文件。": ["For phones, tablets and browsers without folder write: import → process → export ZIP or share, originals unchanged.", "Para móviles, tablets y navegadores sin escritura: importar → procesar → exportar ZIP o compartir, originales intactos."],
     "改用桌面文件夹模式（写回原目录）": ["Switch to desktop folder mode (write back)", "Cambiar a modo carpeta de escritorio (escribir resultados)"],
     "需要桌面版 Chrome / Edge（支持目录读写）": ["Requires desktop Chrome / Edge (folder read/write)", "Requiere Chrome / Edge de escritorio (lectura/escritura de carpetas)"],
-    "图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除": ["Images are processed locally and never uploaded; thumbnail/preview caches stay in your browser and can be cleared anytime", "Las imágenes se procesan localmente y nunca se suben; la caché de miniaturas/vistas previas queda en tu navegador y puede borrarse cuando quieras"],
+    "图片只在本机处理，不会上传；缩略图、预览、图片信息、EXIF 与高清瓦片缓存保存在浏览器本地，可随时清除": ["Images are processed locally and never uploaded; thumbnails, previews, image info, EXIF and HD tile caches stay in your browser and can be cleared anytime", "Las imágenes se procesan localmente y nunca se suben; las cachés de miniaturas, vistas previas, información, EXIF y teselas HD quedan en tu navegador y pueden borrarse cuando quieras"],
     "支持 JPG · PNG · WebP · BMP · GIF · TIFF": ["Supports JPG · PNG · WebP · BMP · GIF · TIFF", "Admite JPG · PNG · WebP · BMP · GIF · TIFF"],
     "适合手机 / 平板 / 无法写入目录的浏览器": ["For phones / tablets / browsers without folder write", "Para móviles / tablets / navegadores sin escritura"],
     "可导出 ZIP，或通过系统分享面板发送": ["Export a ZIP or send via the system share sheet", "Exporta un ZIP o envíalo mediante compartir del sistema"],
@@ -185,6 +185,7 @@
     "上一张": ["Previous image", "Imagen anterior"],
     "下一张": ["Next image", "Imagen siguiente"],
     "图片预览": ["Image preview", "Vista previa"],
+    "高清瓦片预览": ["HD tile preview", "Vista previa de teselas HD"],
     "显影中…": ["Developing…", "Revelando…"],
     "滚轮缩放 · 拖动平移 · 双击切换 100% · 单击空白处关闭 · ← → 切换 · Esc 关闭": ["Wheel to zoom · Drag to pan · Double-click for 100% · Click blank space to close · ← → navigate · Esc close", "Rueda para zoom · Arrastrar para mover · Doble clic para 100% · Clic en vacío para cerrar · ← → navegar · Esc cerrar"],
     "EXIF 信息": ["EXIF info", "Info EXIF"],
@@ -303,6 +304,8 @@
     "图像线程异常退出": ["Image worker exited unexpectedly", "El worker de imagen terminó inesperadamente"],
     "未知的请求类型": ["Unknown request type", "Tipo de solicitud desconocido"],
     "缺少图片文件": ["Missing image file", "Falta el archivo de imagen"],
+    "缺少图像数据": ["Missing image data", "Faltan datos de imagen"],
+    "缺少目标尺寸": ["Missing target dimensions", "Faltan dimensiones de destino"],
     "缺少图片数据": ["Missing image data", "Faltan datos de imagen"],
     "当前浏览器不支持后台图像处理": ["Background image processing is unsupported", "El procesamiento en segundo plano no es compatible"],
     "无法创建画布": ["Cannot create canvas", "No se puede crear el lienzo"],
@@ -563,8 +566,8 @@
     "设置已自动保存{clock}": ["Settings auto-saved{clock}", "Ajustes guardados{clock}"],
     "挑选图片，<br>处理后带走。": ["Pick images,<br>process, take away.", "Elige imágenes,<br>procesa y llévate."],
     "先把一个文件夹<br>放到台面上。": ["Put a folder<br>on the table.", "Coloca una carpeta<br>sobre la mesa."],
-    "<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>可导出 ZIP，或通过系统分享面板发送</li>": ["<li>For phones / tablets / browsers without folder write</li><li>Images are processed locally, never uploaded; caches stay in your browser and can be cleared anytime</li><li>Export ZIP or send via system share</li>", "<li>Para móviles / tablets / navegadores sin escritura</li><li>Las imágenes se procesan localmente y nunca se suben; la caché queda en tu navegador y puede borrarse cuando quieras</li><li>Exporta ZIP o comparte</li>"],
-    "<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>": ["<li>Requires desktop Chrome / Edge (folder read/write)</li><li>Images are processed locally, never uploaded; caches stay in your browser and can be cleared anytime</li><li>Supports JPG · PNG · WebP · BMP · GIF · TIFF</li>", "<li>Requiere Chrome / Edge de escritorio</li><li>Las imágenes se procesan localmente y nunca se suben; la caché queda en tu navegador y puede borrarse cuando quieras</li><li>Admite JPG · PNG · WebP · BMP · GIF · TIFF</li>"],
+    "<li>适合手机 / 平板 / 无法写入目录的浏览器</li><li>图片只在本机处理，不会上传；缩略图、预览、图片信息、EXIF 与高清瓦片缓存保存在浏览器本地，可随时清除</li><li>可导出 ZIP，或通过系统分享面板发送</li>": ["<li>For phones / tablets / browsers without folder write</li><li>Images are processed locally, never uploaded; thumbnails, previews, image info, EXIF and HD tile caches stay in your browser and can be cleared anytime</li><li>Export ZIP or send via system share</li>", "<li>Para móviles / tablets / navegadores sin escritura</li><li>Las imágenes se procesan localmente y nunca se suben; las cachés de miniaturas, vistas previas, información, EXIF y teselas HD quedan en tu navegador y pueden borrarse cuando quieras</li><li>Exporta ZIP o comparte</li>"],
+    "<li>需要桌面版 Chrome / Edge（支持目录读写）</li><li>图片只在本机处理，不会上传；缩略图、预览、图片信息、EXIF 与高清瓦片缓存保存在浏览器本地，可随时清除</li><li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>": ["<li>Requires desktop Chrome / Edge (folder read/write)</li><li>Images are processed locally, never uploaded; thumbnails, previews, image info, EXIF and HD tile caches stay in your browser and can be cleared anytime</li><li>Supports JPG · PNG · WebP · BMP · GIF · TIFF</li>", "<li>Requiere Chrome / Edge de escritorio</li><li>Las imágenes se procesan localmente y nunca se suben; las cachés de miniaturas, vistas previas, información, EXIF y teselas HD quedan en tu navegador y pueden borrarse cuando quieras</li><li>Admite JPG · PNG · WebP · BMP · GIF · TIFF</li>"],
     "短边 {n} px": ["Short edge {n} px", "Lado corto {n} px"],
     "长边 {n} px": ["Long edge {n} px", "Lado largo {n} px"],
     "限定框 {n} px": ["Fit box {n} px", "Recuadro {n} px"],
@@ -611,6 +614,8 @@
     "无法创建 2D 画布": ["Cannot create 2D canvas", "No se puede crear el lienzo 2D"],
     "当前浏览器不支持 WebP 编码，请换用 JPEG 或 PNG": ["This browser cannot encode WebP; use JPEG or PNG", "Este navegador no codifica WebP; usa JPEG o PNG"],
     "浏览器不支持原生图像管线": ["Native image pipeline is unsupported", "La tubería nativa no es compatible"],
+    "当前浏览器不支持原生缩放，请使用 WASM 引擎": ["This browser cannot scale natively; using the WASM engine instead", "Este navegador no puede escalar de forma nativa; se usa el motor WASM"],
+    "WASM 加载失败：{status}": ["WASM failed to load: {status}", "No se pudo cargar WASM: {status}"],
     "当前浏览器不支持后台解码": ["Background decoding is unsupported", "La decodificación en segundo plano no es compatible"],
     "解码失败": ["Decode failed", "Falló la decodificación"],
 
@@ -647,11 +652,17 @@
   const SUPPORTED = { zh: "zh-CN", "zh-cn": "zh-CN", "zh-CN": "zh-CN", en: "en", es: "es", auto: "" };
 
   function detect() {
-    let requested = "";
-    try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
-    if (!requested) requested = window.__IMGRESIZER_LANG__ || "";
+    // Static localized pages force their language; URL overrides on those
+    // pages would make DOM, SEO and the language switcher disagree.
+    let requested = window.__IMGRESIZER_LANG__ || "";
+    if (!requested) {
+      try { requested = new URLSearchParams(location.search).get("lang") || ""; } catch (_) { /* ignore */ }
+    }
     if (!requested) { try { requested = localStorage.getItem(LANG_KEY) || ""; } catch (_) { /* ignore */ } }
-    const raw = String(requested || navigator.language || navigator.userLanguage || "en").toLowerCase();
+    let raw = String(requested || "").trim().toLowerCase();
+    if (!raw || raw === "auto") {
+      raw = String(navigator.language || navigator.userLanguage || "en").toLowerCase();
+    }
     if (raw.startsWith("zh")) return SUPPORTED.zh;
     if (raw.startsWith("es")) return SUPPORTED.es;
     return SUPPORTED.en;
@@ -671,7 +682,7 @@
     return out;
   }
 
-  const ATTRS = ["title", "aria-label", "placeholder", "aria-pressed"];
+  const ATTRS = ["title", "aria-label", "placeholder", "aria-pressed", "alt", "data-loading-label"];
 
   function applySeo() {
     const head = document.head;
@@ -754,7 +765,7 @@
       const tail = raw.slice(raw.indexOf(key) + key.length);
       node.nodeValue = lead + t(key) + tail;
     }
-    for (const el of scope.querySelectorAll("[title],[aria-label],[placeholder]")) {
+    for (const el of scope.querySelectorAll("[title],[aria-label],[placeholder],[aria-pressed],[alt],[data-loading-label]")) {
       for (const attr of ATTRS) {
         if (!el.hasAttribute(attr)) continue;
         const value = el.getAttribute(attr);

@@ -31,10 +31,10 @@
 <meta name="twitter:image:alt" content="ImgResizer local image resizing web app screenshot">
 <meta name="twitter:title" content="ImgResizer — Free Bulk Image Resizer, Compressor &amp; EXIF Remover">
 <meta name="twitter:description" content="Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/en/","description":"Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"en","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["Batch image compression","Custom resize rules","Read JPG, PNG, WebP, BMP, GIF and TIFF; export JPG, PNG or WebP","Strip EXIF and GPS metadata","100% in-browser processing · 0 uploads","Works offline"],"applicationName":"ImgResizer","softwareVersion":"0.1.3","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"ImgResizer","alternateName":"本地图片压印台","url":"https://imgresizer.example.com/en/","description":"Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.","applicationCategory":"MultimediaApplication","operatingSystem":"Any modern web browser","browserRequirements":"Runs in current Chrome, Edge, Firefox and Safari; folder write-back requires a Chromium-based desktop browser.","inLanguage":"en","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"featureList":["Batch image compression","Custom resize rules","Read JPG, PNG, WebP, BMP, GIF and TIFF; export JPG, PNG or WebP","Strip EXIF and GPS metadata","100% in-browser processing · 0 uploads","Works offline"],"applicationName":"ImgResizer","softwareVersion":"0.1.4","screenshot":"https://imgresizer.example.com/og-cover.png"}</script>
 <script>window.__IMGRESIZER_SEO__={"zh-CN":{"title":"ImgResizer — 本地批量压缩图片、改尺寸、转 WebP、去 EXIF","description":"在浏览器本地批量压缩、缩放、转换图片：支持 JPG / PNG / WebP，自定义尺寸与质量，自动去除 EXIF 与定位信息；0 上传、无需安装，可离线使用。","ogLocale":"zh_CN","ogImageAlt":"ImgResizer 本地图片压印台界面截图"},"en":{"title":"ImgResizer — Free Bulk Image Resizer, Compressor & EXIF Remover","description":"Batch compress, resize and convert JPG, PNG and WebP images right in your browser. Set custom size and quality, strip EXIF and GPS metadata automatically — no uploads, no install, works offline.","ogLocale":"en_US","ogImageAlt":"ImgResizer local image resizing web app screenshot"},"es":{"title":"ImgResizer — Redimensionar y comprimir imágenes por lotes (local)","description":"Comprime, redimensiona y convierte imágenes JPG, PNG y WebP por lotes directamente en tu navegador. Ajusta tamaño y calidad, elimina EXIF y GPS automáticamente, sin subidas y con soporte sin conexión.","ogLocale":"es_ES","ogImageAlt":"Captura de la interfaz de ImgResizer"}};window.__IMGRESIZER_LANG__="en";</script>
-<link rel="stylesheet" href="../assets/fonts.9eddfa9e15.css">
-<link rel="stylesheet" href="../assets/style.b3b6984fb2.css">
+<link rel="stylesheet" href="../assets/fonts.d03be77612.css">
+<link rel="stylesheet" href="../assets/style.ff77848de8.css">
 </head>
 <body>
 <div class="grain" aria-hidden="true"></div>
@@ -326,12 +326,12 @@
         <button class="summary-close" id="summaryClose" type="button" aria-label="关闭摘要">×</button>
       </div>
 
-      <div class="progress-panel" id="progressPanel" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="progressLabel">
+      <div class="progress-panel" id="progressPanel" hidden>
         <div class="progress-top">
           <span class="progress-label"><i class="spinner" aria-hidden="true"></i><span id="progressLabel">准备中…</span></span>
           <span id="progressCount">0 / 0</span>
         </div>
-        <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="progress-track" id="progressTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="progressLabel"><div class="progress-fill" id="progressFill"></div></div>
         <div class="progress-bottom">
           <span id="progressFile">—</span>
           <button id="cancelBtnMain" class="link-btn danger" type="button" hidden>停止</button>
@@ -399,7 +399,7 @@
           </div>
           <ul class="empty-notes" id="emptyNotes">
             <li>需要桌面版 Chrome / Edge（支持目录读写）</li>
-            <li>图片只在本机处理，不会上传；缩略图与预览缓存保存在浏览器本地，可随时清除</li>
+            <li>图片只在本机处理，不会上传；缩略图、预览、图片信息、EXIF 与高清瓦片缓存保存在浏览器本地，可随时清除</li>
             <li>支持 JPG · PNG · WebP · BMP · GIF · TIFF</li>
           </ul>
         </div>
@@ -414,7 +414,7 @@
         <button class="sheet-close" id="inspectorSheetClose" type="button">完成</button>
       </div>
       <div class="inspector-scroll">
-      <div class="preview-frame" id="previewFrame" tabindex="0" role="button" aria-label="打开大图预览">
+      <div class="preview-frame" id="previewFrame" tabindex="0" role="button" aria-label="打开大图预览" data-loading-label="显影中…">
         <div class="preview-empty" id="previewEmpty">
           <span class="frame-no">FRAME 00</span>
           <p id="previewEmptyText">点选任意文件<br>在这里查看样张</p>
@@ -453,7 +453,7 @@
     <span>IMGRESIZER WEB — 单文件 WASM 工具</span>
     <span>无网络请求 · 无遥测 · 图片不离开本机</span>
     <span>Chrome / Edge · File System Access API</span>
-    <span class="app-version" id="appVersion">v0.1.3</span>
+    <span class="app-version" id="appVersion">v0.1.4</span>
   </footer>
 </div>
 
@@ -517,10 +517,10 @@
 
 <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
-<script id="wasm-b64" type="application/octet-stream" data-src="../assets/core.95065001da.wasm"></script>
-<script id="thumb-worker-src" type="text/plain" data-src="../assets/thumb-worker.9b9425bdd2.js"></script>
-<script id="worker-src" type="text/plain" data-src="../assets/worker.6d724e6ca8.js"></script>
-<script src="../assets/i18n.56761f5624.js"></script>
-<script src="../assets/app.35195ac88f.js"></script>
+<script id="wasm-b64" type="application/octet-stream" data-src="../assets/core.6674aa73a6.wasm"></script>
+<script id="thumb-worker-src" type="text/plain" data-src="../assets/thumb-worker.14037c2fc3.js"></script>
+<script id="worker-src" type="text/plain" data-src="../assets/worker.fa0f688b4c.js"></script>
+<script src="../assets/i18n.e7fbad9841.js"></script>
+<script src="../assets/app.d666dad7c3.js"></script>
 </body>
 </html>

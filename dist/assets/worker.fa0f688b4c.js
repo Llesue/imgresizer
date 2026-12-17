@@ -39,46 +39,51 @@ async function initWasm(source) {
 // before issuing another WASM call in this worker.
 function readResult() {
   const mem = ex.memory.buffer;
-  const ptr = ex.result_ptr();
-  const total = ex.result_len();
-  const view = new DataView(mem, ptr, total);
-  const metaLen = view.getUint32(0, true);
-  const payloadLen = view.getUint32(4, true);
-  const metaText = new TextDecoder().decode(new Uint8Array(mem, ptr + 8, metaLen));
-  const payload = new Uint8Array(mem, ptr + 8 + metaLen, payloadLen);
+  const metaPtr = ex.result_meta_ptr();
+  const metaLen = ex.result_meta_len();
+  const metaText = new TextDecoder().decode(new Uint8Array(mem, metaPtr, metaLen));
+  const payloadPtr = ex.result_payload_ptr();
+  const payloadLen = ex.result_payload_len();
+  const payload = new Uint8Array(mem, payloadPtr, payloadLen);
   return { meta: JSON.parse(metaText), payload };
 }
 
 function inspectBytes(bytes) {
   const ptr = ex.alloc(bytes.length);
-  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-  ex.inspect(ptr, bytes.length);
-  const res = readResult();
-  ex.dealloc(ptr, bytes.length);
-  return res.meta;
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    ex.inspect(ptr, bytes.length);
+    return readResult().meta;
+  } finally {
+    try { ex.dealloc(ptr, bytes.length); } catch (_) { /* ignore */ }
+  }
 }
 
 function exifBytes(bytes) {
   const ptr = ex.alloc(bytes.length);
-  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
-  ex.exif(ptr, bytes.length);
-  const res = readResult();
-  ex.dealloc(ptr, bytes.length);
-  return res.meta;
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    ex.exif(ptr, bytes.length);
+    return readResult().meta;
+  } finally {
+    try { ex.dealloc(ptr, bytes.length); } catch (_) { /* ignore */ }
+  }
 }
 
 function wasmProcessBytes(bytes, options) {
   const optsBytes = new TextEncoder().encode(JSON.stringify(options));
   const total = 4 + optsBytes.length + bytes.length;
   const ptr = ex.alloc(total);
-  const mem = new Uint8Array(ex.memory.buffer, ptr, total);
-  new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
-  mem.set(optsBytes, 4);
-  mem.set(bytes, 4 + optsBytes.length);
-  ex.process(ptr, total);
-  const res = readResult();
-  ex.dealloc(ptr, total);
-  return res;
+  try {
+    const mem = new Uint8Array(ex.memory.buffer, ptr, total);
+    new DataView(ex.memory.buffer, ptr, 4).setUint32(0, optsBytes.length, true);
+    mem.set(optsBytes, 4);
+    mem.set(bytes, 4 + optsBytes.length);
+    ex.process(ptr, total);
+    return readResult();
+  } finally {
+    try { ex.dealloc(ptr, total); } catch (_) { /* ignore */ }
+  }
 }
 
 async function encodeWebpRgba(payload, width, height, quality) {

@@ -16,6 +16,7 @@
   };
 
   const DEFAULT_MTIME = 1700000000000; // deterministic lastModified so cache keys are stable across reloads
+  let dirIdentity = 0;
 
   class MockFileHandle {
     constructor(name, bytes, lastModified) {
@@ -67,6 +68,10 @@
       this.children = new Map();
       this.perm = "granted";
       this.requestCount = 0;
+      this._identity = ++dirIdentity;
+    }
+    async isSameEntry(other) {
+      return other === this || (!!other && other._identity === this._identity);
     }
     addDir(name) {
       const d = new MockDirHandle(name);

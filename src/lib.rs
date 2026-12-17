@@ -5,11 +5,13 @@ use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{IntoImageView, PixelType, ResizeOptions, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{DynamicImage, ImageEncoder, ImageFormat, RgbImage};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, RgbImage};
 use libjpeg_turbo_rs::{compress as turbo_jpeg_compress, PixelFormat, Subsampling};
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use serde_json::{json, Value};
 
 mod embedded_thumb;
+mod jpeg_roi;
 mod jpeg_scaled;
 mod tile_bundle;
 mod tiff_stream;
@@ -54,7 +56,8 @@ impl CoreError {
     }
 }
 
-static mut RESULT: Vec<u8> = Vec::new();
+static mut RESULT_META: Vec<u8> = Vec::new();
+static mut RESULT_PAYLOAD: Vec<u8> = Vec::new();
 
 // ---------------------------------------------------------------------------
 // Raw WASM ABI
@@ -79,17 +82,27 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn result_ptr() -> *const u8 {
-    unsafe { (*std::ptr::addr_of!(RESULT)).as_ptr() }
+pub extern "C" fn result_meta_ptr() -> *const u8 {
+    unsafe { (*std::ptr::addr_of!(RESULT_META)).as_ptr() }
 }
 
 #[no_mangle]
-pub extern "C" fn result_len() -> usize {
-    unsafe { (*std::ptr::addr_of!(RESULT)).len() }
+pub extern "C" fn result_meta_len() -> usize {
+    unsafe { (*std::ptr::addr_of!(RESULT_META)).len() }
 }
 
-/// Inspect an image header (first ~256 KB is enough). Result is stored in
-/// RESULT as [meta_len u32][payload_len u32][meta JSON][payload].
+#[no_mangle]
+pub extern "C" fn result_payload_ptr() -> *const u8 {
+    unsafe { (*std::ptr::addr_of!(RESULT_PAYLOAD)).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn result_payload_len() -> usize {
+    unsafe { (*std::ptr::addr_of!(RESULT_PAYLOAD)).len() }
+}
+
+/// Inspect an image header (first ~256 KB is enough). Result metadata and
+/// payload are stored in separate buffers to avoid copying large payloads.
 #[no_mangle]
 pub extern "C" fn inspect(ptr: *const u8, len: usize) -> u32 {
     let input = if ptr.is_null() || len == 0 {
@@ -98,7 +111,7 @@ pub extern "C" fn inspect(ptr: *const u8, len: usize) -> u32 {
         unsafe { slice::from_raw_parts(ptr, len) }
     };
     let meta = inspect_inner(input);
-    set_result(&meta, &[]);
+    set_result(&meta, Vec::new());
     0
 }
 
@@ -112,7 +125,7 @@ pub extern "C" fn exif(ptr: *const u8, len: usize) -> u32 {
         unsafe { slice::from_raw_parts(ptr, len) }
     };
     let meta = exif_inner(input);
-    set_result(&meta, &[]);
+    set_result(&meta, Vec::new());
     0
 }
 
@@ -135,11 +148,11 @@ pub extern "C" fn thumbnail(ptr: *const u8, len: usize) -> u32 {
                 "orientation": t.orientation,
                 "source": t.source
             });
-            set_result(&meta, &t.bytes);
+            set_result(&meta, t.bytes);
         }
         None => {
             let meta = json!({ "ok": false, "error": "未找到内置缩略图", "errorCode": "no_embedded_thumbnail" });
-            set_result(&meta, &[]);
+            set_result(&meta, Vec::new());
         }
     }
     0
@@ -163,11 +176,11 @@ pub extern "C" fn photoshop_thumbnail(ptr: *const u8, len: usize) -> u32 {
                 "orientation": t.orientation,
                 "source": t.source
             });
-            set_result(&meta, &t.bytes);
+            set_result(&meta, t.bytes);
         }
         None => {
             let meta = json!({ "ok": false, "error": "未找到内置缩略图", "errorCode": "no_embedded_thumbnail" });
-            set_result(&meta, &[]);
+            set_result(&meta, Vec::new());
         }
     }
     0
@@ -183,7 +196,7 @@ pub extern "C" fn process(ptr: *const u8, len: usize) -> u32 {
         unsafe { slice::from_raw_parts(ptr, len) }
     };
     let (meta, payload) = process_inner(input);
-    set_result(&meta, &payload);
+    set_result(&meta, payload);
     0
 }
 
@@ -192,7 +205,7 @@ pub extern "C" fn process(ptr: *const u8, len: usize) -> u32 {
 /// Options: `{ "tileSize": 1024, "quality": 85 }`.
 #[no_mangle]
 pub extern "C" fn tiles(ptr: *const u8, len: usize) -> u32 {
-    tiles_common(ptr, len, None)
+    tiles_common(ptr, len, None, None)
 }
 
 #[no_mangle]
@@ -227,32 +240,80 @@ pub extern "C" fn tiles_decode_session(ptr: *const u8, len: usize) -> u32 {
         Err(e) => Err(e),
     };
     match result {
-        Ok(meta) => set_result(&meta, &[]),
-        Err(e) => set_result(&e.to_meta(), &[]),
+        Ok(meta) => set_result(&meta, Vec::new()),
+        Err(e) => set_result(&e.to_meta(), Vec::new()),
     }
     0
 }
 
-/// Build only tile rows [ty_start, ty_end) (JPEG decoded session / upright
-/// strip TIFF fast path; other layouts fall back to a full bundle).
+/// Build only tile rows [ty_start, ty_end) (full tile width). Retained for
+/// callers that predate rectangular tile requests; new callers should use
+/// `tiles_range_rect`.
 #[no_mangle]
 pub extern "C" fn tiles_range(ptr: *const u8, len: usize, ty_start: u32, ty_end: u32) -> u32 {
+    tiles_range_common(ptr, len, Some((ty_start, ty_end)), None)
+}
+
+/// Build only tiles intersecting `[ty_start, ty_end)` rows and
+/// `[tx_start, tx_end)` columns (JPEG session / upright strip TIFF; other
+/// layouts fall back to a full bundle flagged with `range_full_bundle`).
+#[no_mangle]
+pub extern "C" fn tiles_range_rect(
+    ptr: *const u8,
+    len: usize,
+    ty_start: u32,
+    ty_end: u32,
+    tx_start: u32,
+    tx_end: u32,
+) -> u32 {
+    tiles_range_common(
+        ptr,
+        len,
+        Some((ty_start, ty_end)),
+        Some((tx_start, tx_end)),
+    )
+}
+
+fn tiles_range_common(
+    ptr: *const u8,
+    len: usize,
+    row_range: Option<(u32, u32)>,
+    col_range: Option<(u32, u32)>,
+) -> u32 {
     if jpeg_scaled::has_tile_session() {
-        match jpeg_scaled::tile_session_range(Some((ty_start, ty_end))) {
-            Ok(bundle) => set_result(&bundle.to_meta(), &bundle.payload),
-            Err(e) => set_result(&e.to_meta(), &[]),
+        match jpeg_scaled::tile_session_rect(row_range, col_range) {
+            Ok(bundle) => {
+                let meta = bundle.to_meta();
+                set_result(&meta, bundle.payload);
+            }
+            Err(e) => set_result(&e.to_meta(), Vec::new()),
         }
         return 0;
     }
-    // Without an open JPEG tile session the range is ignored by the full
-    // builder; reject explicitly so callers do not accidentally decode all
-    // tiles when they asked for one band.
+    // Without an open JPEG tile session, JPEG input must be rejected so
+    // callers do not accidentally decode all tiles when they asked for one
+    // band. TIFF keeps streaming from the supplied buffer; generic rasters
+    // return a full bundle flagged with range_full_bundle.
     if ptr.is_null() || len == 0 {
         let e = CoreError::new("tile_session_required", "瓦片会话尚未打开");
-        set_result(&e.to_meta(), &[]);
+        set_result(&e.to_meta(), Vec::new());
         return 0;
     }
-    tiles_common(ptr, len, Some((ty_start, ty_end)))
+    let input = unsafe { slice::from_raw_parts(ptr, len) };
+    match parse_tiles_args(input) {
+        Err(e) => {
+            set_result(&e.to_meta(), Vec::new());
+            return 0;
+        }
+        Ok((_, _, image_bytes)) => {
+            if jpeg_scaled::is_jpeg_magic(image_bytes) {
+                let e = CoreError::new("tile_session_required", "瓦片会话尚未打开");
+                set_result(&e.to_meta(), Vec::new());
+                return 0;
+            }
+        }
+    }
+    tiles_common(ptr, len, row_range, col_range)
 }
 
 fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
@@ -292,7 +353,12 @@ fn parse_tiles_args(input: &[u8]) -> Result<(u32, u8, &[u8]), CoreError> {
     Ok((tile_size, quality, image_bytes))
 }
 
-fn tiles_common(ptr: *const u8, len: usize, row_range: Option<(u32, u32)>) -> u32 {
+fn tiles_common(
+    ptr: *const u8,
+    len: usize,
+    row_range: Option<(u32, u32)>,
+    col_range: Option<(u32, u32)>,
+) -> u32 {
     let input = if ptr.is_null() || len == 0 {
         &[][..]
     } else {
@@ -301,71 +367,64 @@ fn tiles_common(ptr: *const u8, len: usize, row_range: Option<(u32, u32)>) -> u3
     let (tile_size, quality, image_bytes) = match parse_tiles_args(input) {
         Ok(v) => v,
         Err(e) => {
-            set_result(&e.to_meta(), &[]);
+            set_result(&e.to_meta(), Vec::new());
             return 0;
         }
     };
+    if let Some((a, b)) = row_range {
+        if a >= b {
+            let e = CoreError::new("invalid_range", "无效的瓦片范围");
+            set_result(&e.to_meta(), Vec::new());
+            return 0;
+        }
+    }
+    if let Some((a, b)) = col_range {
+        if a >= b {
+            let e = CoreError::new("invalid_range", "无效的瓦片范围");
+            set_result(&e.to_meta(), Vec::new());
+            return 0;
+        }
+    }
+    let has_range = row_range.is_some() || col_range.is_some();
     let result = if tiff_stream::is_tiff_magic(image_bytes) {
-        tiff_stream::process_tiff_tiles_range(image_bytes, tile_size, quality, row_range)
+        tiff_stream::process_tiff_tiles_range(image_bytes, tile_size, quality, row_range, col_range)
     } else if jpeg_scaled::is_jpeg_magic(image_bytes) {
         jpeg_scaled::jpeg_tiles(image_bytes, tile_size, quality)
     } else {
-        // Generic raster fallback (PNG / WebP / GIF / BMP): previously these
-        // returned tile_unsupported after native tiling failed, leaving large
-        // PNG/WebP files with no HD tiles at all.
+        // Generic raster fallback (PNG / WebP / GIF / BMP). Dimensions are
+        // checked before decoding, and ICC/orientation handling matches the
+        // normal process path so previews and tiles share the same colours.
         (|| -> Result<tile_bundle::TileBundle, CoreError> {
-            let img = image::load_from_memory(image_bytes).map_err(|e| {
-                let detail = e.to_string();
-                CoreError::new("decode_failed", format!("解码失败：{detail}"))
-                    .with_args(json!({ "detail": detail }))
-            })?;
-            let w = img.width();
-            let h = img.height();
-            if w == 0 || h == 0 {
+            let decoded = decode_raster_oriented_srgb(image_bytes)?;
+            let (ow, oh) = (decoded.img.width(), decoded.img.height());
+            if ow == 0 || oh == 0 {
                 return Err(CoreError::new("zero_dimensions", "图片尺寸为 0"));
             }
-            if w as u64 * h as u64 > MAX_PIXELS {
-                let mp = (w as f64 * h as f64 / 1_000_000.0).round() as u64;
-                return Err(CoreError::new(
-                    "too_large",
-                    format!("图片像素过大（约 {mp} MP），浏览器版单张上限约 100 MP"),
-                )
-                .with_args(json!({ "mp": mp })));
+            let mut bundle =
+                tile_bundle::TileBundle::from_dynamic_image(decoded.img, ow, oh, tile_size, quality)
+                    .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))?;
+            if has_range {
+                bundle.range_full_bundle = true;
             }
-            let orientation = read_orientation(image_bytes);
-            let img = apply_orientation(img, orientation);
-            let (ow, oh) = (img.width(), img.height());
-            tile_bundle::TileBundle::from_dynamic_image(img, ow, oh, tile_size, quality)
-                .map_err(|e| CoreError::new("encode_failed", format!("瓦片编码失败：{e}")))
+            Ok(bundle)
         })()
     };
     match result {
-        Ok(bundle) => set_result(&bundle.to_meta(), &bundle.payload),
-        Err(e) => set_result(&e.to_meta(), &[]),
+        Ok(bundle) => {
+            let meta = bundle.to_meta();
+            set_result(&meta, bundle.payload);
+        }
+        Err(e) => set_result(&e.to_meta(), Vec::new()),
     }
     0
 }
 
-fn set_result(meta: &Value, payload: &[u8]) {
+fn set_result(meta: &Value, payload: Vec<u8>) {
     let meta_bytes = serde_json::to_vec(meta)
         .unwrap_or_else(|_| br#"{"ok":false,"error":"failed to serialize result"}"#.to_vec());
-    let meta_len = u32::try_from(meta_bytes.len()).unwrap_or(u32::MAX);
-    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::new();
-    if out.try_reserve_exact(8usize.saturating_add(meta_bytes.len()).saturating_add(payload.len())).is_err() {
-        return;
-    }
-    out.extend_from_slice(&meta_len.to_le_bytes());
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&meta_bytes);
-    out.extend_from_slice(payload);
-    // Release a previously huge buffer instead of keeping its capacity
-    // resident in the long-lived worker while idle.
-    if out.capacity() > 4 * 1024 * 1024 && out.len() * 4 < out.capacity() {
-        out.shrink_to_fit();
-    }
     unsafe {
-        *std::ptr::addr_of_mut!(RESULT) = out;
+        *std::ptr::addr_of_mut!(RESULT_META) = meta_bytes;
+        *std::ptr::addr_of_mut!(RESULT_PAYLOAD) = payload;
     }
 }
 
@@ -946,27 +1005,18 @@ fn process_inner(input: &[u8]) -> (Value, Vec<u8>) {
     }
 }
 
-fn run_pipeline(
-    image_bytes: &[u8],
-    opts: &ProcessOptions,
-) -> Result<(Value, Vec<u8>), CoreError> {
-    // Streaming TIFF path: handles huge TIFFs without allocating full RGBA.
-    if tiff_stream::is_tiff_magic(image_bytes) {
-        match tiff_stream::process_tiff(image_bytes, opts)? {
-            tiff_stream::TiffOutcome::Done { meta, payload } => return Ok((meta, payload)),
-            tiff_stream::TiffOutcome::Fallback => {}
-        }
-    }
-    // DCT-scaled JPEG path: decodes huge JPEGs near the target resolution
-    // instead of materialising full 200-300 MP pixel buffers.
-    if jpeg_scaled::is_jpeg_magic(image_bytes) {
-        match jpeg_scaled::process_jpeg(image_bytes, opts)? {
-            jpeg_scaled::JpegOutcome::Done { meta, payload } => return Ok((meta, payload)),
-            jpeg_scaled::JpegOutcome::Fallback => {}
-        }
-    }
+pub(crate) struct RasterDecoded {
+    pub img: DynamicImage,
+    pub format: ImageFormat,
+    pub orientation: u32,
+}
 
-    // 1. Identify format and guard against absurdly large images before decode.
+/// Decode a generic raster image (PNG / WebP / GIF / BMP and JPEG fallback)
+/// after checking dimensions, applying EXIF orientation and converting any
+/// embedded Rgb/Gray ICC profile to sRGB. ICC transforms run at the source
+/// bit depth (8 or 16 bit) before the result is normalised to 8-bit for
+/// resizing/tiling.
+pub(crate) fn decode_raster_oriented_srgb(image_bytes: &[u8]) -> Result<RasterDecoded, CoreError> {
     let reader = image::ImageReader::new(Cursor::new(image_bytes))
         .with_guessed_format()
         .map_err(|e| {
@@ -996,23 +1046,58 @@ fn run_pipeline(
         );
     }
 
-    // 2. Decode, then apply EXIF orientation before anything else.
-    let mut img = image::load_from_memory_with_format(image_bytes, input_format).map_err(|e| {
+    let mut decoder = image::ImageReader::with_format(Cursor::new(image_bytes), input_format)
+        .into_decoder()
+        .map_err(|e| {
+            let detail = e.to_string();
+            CoreError::new("decode_failed", format!("解码失败：{detail}"))
+                .with_args(json!({ "detail": detail }))
+        })?;
+    let icc_profile = decoder.icc_profile().ok().flatten();
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| {
         let detail = e.to_string();
         CoreError::new("decode_failed", format!("解码失败：{detail}"))
             .with_args(json!({ "detail": detail }))
     })?;
     let orientation = read_orientation(image_bytes);
     img = apply_orientation(img, orientation);
+    if let Some(profile) = icc_profile.as_deref() {
+        img = apply_icc_profile_to_srgb(img, profile);
+    }
+    img = normalize_to_8bit(img);
+    Ok(RasterDecoded {
+        img,
+        format: input_format,
+        orientation,
+    })
+}
 
-    // Normalise to 8-bit RGB / RGBA. This also drops EXIF/XMP/ICC: the output
-    // is encoded from raw pixels, so no metadata is carried over.
-    let has_alpha = img.color().has_alpha();
-    img = if has_alpha {
-        DynamicImage::ImageRgba8(img.into_rgba8())
-    } else {
-        DynamicImage::ImageRgb8(img.into_rgb8())
-    };
+fn run_pipeline(
+    image_bytes: &[u8],
+    opts: &ProcessOptions,
+) -> Result<(Value, Vec<u8>), CoreError> {
+    // Streaming TIFF path: handles huge TIFFs without allocating full RGBA.
+    if tiff_stream::is_tiff_magic(image_bytes) {
+        match tiff_stream::process_tiff(image_bytes, opts)? {
+            tiff_stream::TiffOutcome::Done { meta, payload } => return Ok((meta, payload)),
+            tiff_stream::TiffOutcome::Fallback => {}
+        }
+    }
+    // DCT-scaled JPEG path: decodes huge JPEGs near the target resolution
+    // instead of materialising full 200-300 MP pixel buffers.
+    if jpeg_scaled::is_jpeg_magic(image_bytes) {
+        match jpeg_scaled::process_jpeg(image_bytes, opts)? {
+            jpeg_scaled::JpegOutcome::Done { meta, payload } => return Ok((meta, payload)),
+            jpeg_scaled::JpegOutcome::Fallback => {}
+        }
+    }
+
+    // 1-2. Identify dimensions, decode, apply EXIF orientation and convert
+    // any embedded ICC profile to sRGB at the source bit depth.
+    let decoded = decode_raster_oriented_srgb(image_bytes)?;
+    let input_format = decoded.format;
+    let orientation = decoded.orientation;
+    let mut img = decoded.img;
 
     let (in_w, in_h) = (img.width(), img.height());
 
@@ -1080,9 +1165,43 @@ fn encode_jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, q);
     encoder
-        .encode_image(&DynamicImage::ImageRgb8(rgb.clone()))
+        .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
         .map_err(|e| CoreError::new("encode_failed", format!("JPEG 编码失败：{e}")))?;
     Ok(out)
+}
+
+pub(crate) fn encode_png_with_level(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ExtendedColorType,
+    level: &str,
+) -> Result<Vec<u8>, String> {
+    fn encode(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        color: ExtendedColorType,
+        compression: CompressionType,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let encoder = PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive);
+        encoder
+            .write_image(data, width, height, color)
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+    match level {
+        "fast" => encode(data, width, height, color, CompressionType::Fast),
+        "best" => {
+            // Deflate level 9 is not guaranteed to beat level 6 on every
+            // image/filter combination; compare both and keep the smaller.
+            let best = encode(data, width, height, color, CompressionType::Best)?;
+            let default = encode(data, width, height, color, CompressionType::Default)?;
+            Ok(if default.len() < best.len() { default } else { best })
+        }
+        _ => encode(data, width, height, color, CompressionType::Default),
+    }
 }
 
 pub(crate) fn finalize_image(
@@ -1109,27 +1228,19 @@ pub(crate) fn finalize_image(
     };
     let (payload_kind, payload) = match out_fmt.as_str() {
         "jpeg" => {
-            let rgb = flatten_to_rgb(&img, opts.background);
+            let rgb = flatten_to_rgb(img, opts.background);
             let out = encode_jpeg_rgb(&rgb, opts.quality)?;
             ("encoded", out)
         }
         "png" => {
-            let mut out = Vec::new();
-            {
-                let compression = match opts.png_compression.as_str() {
-                    "fast" => CompressionType::Fast,
-                    "best" => CompressionType::Best,
-                    _ => CompressionType::Default,
-                };
-                let encoder = PngEncoder::new_with_quality(
-                    &mut out,
-                    compression,
-                    FilterType::Adaptive,
-                );
-                encoder
-                    .write_image(img.as_bytes(), out_w, out_h, img.color().into())
-                    .map_err(|e| CoreError::new("encode_failed", format!("PNG 编码失败：{e}")))?;
-            }
+            let out = encode_png_with_level(
+                img.as_bytes(),
+                out_w,
+                out_h,
+                img.color().into(),
+                &opts.png_compression,
+            )
+            .map_err(|e| CoreError::new("encode_failed", format!("PNG 编码失败：{e}")))?;
             ("encoded", out)
         }
         "webp" => {
@@ -1210,11 +1321,11 @@ pub(crate) fn compute_dims(w: u32, h: u32, opts: &ProcessOptions) -> (u32, u32) 
     (nw, nh)
 }
 
-fn flatten_to_rgb(img: &DynamicImage, bg: [u8; 3]) -> RgbImage {
+fn flatten_to_rgb(img: DynamicImage, bg: [u8; 3]) -> RgbImage {
     if !img.color().has_alpha() {
-        return img.to_rgb8();
+        return img.into_rgb8();
     }
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut out = RgbImage::new(w, h);
     for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
@@ -1225,6 +1336,380 @@ fn flatten_to_rgb(img: &DynamicImage, bg: [u8; 3]) -> RgbImage {
         dst[2] = ((src[2] as u32 * a + bg[2] as u32 * inv + 127) / 255) as u8;
     }
     out
+}
+
+fn normalize_to_8bit(img: DynamicImage) -> DynamicImage {
+    fn scale_u16(v: u16) -> u8 {
+        ((v as u32 * 255 + 32767) / 65535) as u8
+    }
+    match img {
+        DynamicImage::ImageRgb16(buf) => {
+            let (w, h) = buf.dimensions();
+            let mut out = Vec::with_capacity(buf.as_raw().len());
+            for &v in buf.as_raw() {
+                out.push(scale_u16(v));
+            }
+            // The loop above already visits every u16 sample; each sample
+            // maps to one byte, so the result length is exactly w*h*3.
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, out)
+                    .unwrap_or_else(|| RgbImage::new(1, 1)),
+            )
+        }
+        DynamicImage::ImageRgba16(buf) => {
+            let (w, h) = buf.dimensions();
+            let mut out = Vec::with_capacity(buf.as_raw().len());
+            for &v in buf.as_raw() {
+                out.push(scale_u16(v));
+            }
+            DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(w, h, out)
+                    .unwrap_or_else(|| image::RgbaImage::new(1, 1)),
+            )
+        }
+        other => {
+            if other.color().has_alpha() {
+                DynamicImage::ImageRgba8(other.into_rgba8())
+            } else {
+                DynamicImage::ImageRgb8(other.into_rgb8())
+            }
+        }
+    }
+}
+
+fn icc_rgb8_transform(
+    src: &ColorProfile,
+    layout: Layout,
+    raw: Vec<u8>,
+    w: u32,
+    h: u32,
+    channels: usize,
+) -> Result<Vec<u8>, Vec<u8>> {
+    let dst = ColorProfile::new_srgb();
+    let Ok(transform) = src.create_transform_8bit(
+        layout,
+        &dst,
+        layout,
+        TransformOptions::default(),
+    ) else {
+        return Err(raw);
+    };
+    let Some(row_len) = (w as usize).checked_mul(channels) else {
+        return Err(raw);
+    };
+    let Some(total) = row_len.checked_mul(h as usize) else {
+        return Err(raw);
+    };
+    if row_len == 0 || raw.len() < total {
+        return Err(raw);
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total).is_err() {
+        return Err(raw);
+    }
+    out.resize(total, 0u8);
+    for y in 0..h as usize {
+        let range = y * row_len..(y + 1) * row_len;
+        if transform.transform(&raw[range.clone()], &mut out[range]).is_err() {
+            return Err(raw);
+        }
+    }
+    Ok(out)
+}
+
+fn icc_rgb16_transform(
+    src: &ColorProfile,
+    layout: Layout,
+    raw: Vec<u16>,
+    w: u32,
+    h: u32,
+    channels: usize,
+) -> Result<Vec<u16>, Vec<u16>> {
+    let dst = ColorProfile::new_srgb();
+    let Ok(transform) = src.create_transform_16bit(
+        layout,
+        &dst,
+        layout,
+        TransformOptions::default(),
+    ) else {
+        return Err(raw);
+    };
+    let Some(row_len) = (w as usize).checked_mul(channels) else {
+        return Err(raw);
+    };
+    let Some(total) = row_len.checked_mul(h as usize) else {
+        return Err(raw);
+    };
+    if row_len == 0 || raw.len() < total {
+        return Err(raw);
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total).is_err() {
+        return Err(raw);
+    }
+    out.resize(total, 0u16);
+    for y in 0..h as usize {
+        let range = y * row_len..(y + 1) * row_len;
+        if transform.transform(&raw[range.clone()], &mut out[range]).is_err() {
+            return Err(raw);
+        }
+    }
+    Ok(out)
+}
+
+fn icc_gray8_transform(
+    src: &ColorProfile,
+    raw: Vec<u8>,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+) -> Result<Vec<u8>, Vec<u8>> {
+    let dst = ColorProfile::new_srgb();
+    let Ok(transform) = src.create_transform_8bit(
+        Layout::Gray,
+        &dst,
+        Layout::Rgb,
+        TransformOptions::default(),
+    ) else {
+        return Err(raw);
+    };
+    let ww = w as usize;
+    let hh = h as usize;
+    let in_ch = if has_alpha { 2 } else { 1 };
+    let out_ch = if has_alpha { 4 } else { 3 };
+    let Some(raw_len) = ww.checked_mul(hh).and_then(|n| n.checked_mul(in_ch)) else {
+        return Err(raw);
+    };
+    let Some(out_len) = ww.checked_mul(hh).and_then(|n| n.checked_mul(out_ch)) else {
+        return Err(raw);
+    };
+    let Some(row_rgb_len) = ww.checked_mul(3) else {
+        return Err(raw);
+    };
+    let Some(row_out_len) = ww.checked_mul(out_ch) else {
+        return Err(raw);
+    };
+    if ww == 0 || hh == 0 || raw.len() < raw_len {
+        return Err(raw);
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return Err(raw);
+    }
+    out.resize(out_len, 0u8);
+    let mut gray = Vec::new();
+    if gray.try_reserve_exact(ww).is_err() {
+        return Err(raw);
+    }
+    gray.resize(ww, 0u8);
+    let mut rgb = Vec::new();
+    if rgb.try_reserve_exact(row_rgb_len).is_err() {
+        return Err(raw);
+    }
+    rgb.resize(row_rgb_len, 0u8);
+    for y in 0..hh {
+        let in_row = &raw[y * ww * in_ch..(y + 1) * ww * in_ch];
+        if has_alpha {
+            for x in 0..ww {
+                gray[x] = in_row[x * 2];
+            }
+        } else {
+            gray.copy_from_slice(in_row);
+        }
+        if transform.transform(&gray, &mut rgb).is_err() {
+            return Err(raw);
+        }
+        let out_row = &mut out[y * row_out_len..(y + 1) * row_out_len];
+        if has_alpha {
+            for x in 0..ww {
+                out_row[x * 4] = rgb[x * 3];
+                out_row[x * 4 + 1] = rgb[x * 3 + 1];
+                out_row[x * 4 + 2] = rgb[x * 3 + 2];
+                out_row[x * 4 + 3] = in_row[x * 2 + 1];
+            }
+        } else {
+            out_row.copy_from_slice(&rgb);
+        }
+    }
+    Ok(out)
+}
+
+fn icc_gray16_transform(
+    src: &ColorProfile,
+    raw: Vec<u16>,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+) -> Result<Vec<u16>, Vec<u16>> {
+    let dst = ColorProfile::new_srgb();
+    let Ok(transform) = src.create_transform_16bit(
+        Layout::Gray,
+        &dst,
+        Layout::Rgb,
+        TransformOptions::default(),
+    ) else {
+        return Err(raw);
+    };
+    let ww = w as usize;
+    let hh = h as usize;
+    let in_ch = if has_alpha { 2 } else { 1 };
+    let out_ch = if has_alpha { 4 } else { 3 };
+    let Some(raw_len) = ww.checked_mul(hh).and_then(|n| n.checked_mul(in_ch)) else {
+        return Err(raw);
+    };
+    let Some(out_len) = ww.checked_mul(hh).and_then(|n| n.checked_mul(out_ch)) else {
+        return Err(raw);
+    };
+    let Some(row_rgb_len) = ww.checked_mul(3) else {
+        return Err(raw);
+    };
+    let Some(row_out_len) = ww.checked_mul(out_ch) else {
+        return Err(raw);
+    };
+    if ww == 0 || hh == 0 || raw.len() < raw_len {
+        return Err(raw);
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return Err(raw);
+    }
+    out.resize(out_len, 0u16);
+    let mut gray = Vec::new();
+    if gray.try_reserve_exact(ww).is_err() {
+        return Err(raw);
+    }
+    gray.resize(ww, 0u16);
+    let mut rgb = Vec::new();
+    if rgb.try_reserve_exact(row_rgb_len).is_err() {
+        return Err(raw);
+    }
+    rgb.resize(row_rgb_len, 0u16);
+    for y in 0..hh {
+        let in_row = &raw[y * ww * in_ch..(y + 1) * ww * in_ch];
+        if has_alpha {
+            for x in 0..ww {
+                gray[x] = in_row[x * 2];
+            }
+        } else {
+            gray.copy_from_slice(in_row);
+        }
+        if transform.transform(&gray, &mut rgb).is_err() {
+            return Err(raw);
+        }
+        let out_row = &mut out[y * row_out_len..(y + 1) * row_out_len];
+        if has_alpha {
+            for x in 0..ww {
+                out_row[x * 4] = rgb[x * 3];
+                out_row[x * 4 + 1] = rgb[x * 3 + 1];
+                out_row[x * 4 + 2] = rgb[x * 3 + 2];
+                out_row[x * 4 + 3] = in_row[x * 2 + 1];
+            }
+        } else {
+            out_row.copy_from_slice(&rgb);
+        }
+    }
+    Ok(out)
+}
+
+fn apply_icc_profile_to_srgb(img: DynamicImage, profile: &[u8]) -> DynamicImage {
+    let Ok(src) = ColorProfile::new_from_slice(profile) else {
+        return img;
+    };
+    if src.color_space == DataColorSpace::Rgb {
+        return match img {
+            DynamicImage::ImageRgb8(buf) => {
+                let (w, h) = buf.dimensions();
+                let out = icc_rgb8_transform(&src, Layout::Rgb, buf.into_raw(), w, h, 3)
+                    .unwrap_or_else(|raw| raw);
+                RgbImage::from_raw(w, h, out)
+                    .map(DynamicImage::ImageRgb8)
+                    .unwrap_or_else(|| DynamicImage::new_rgb8(1, 1))
+            }
+            DynamicImage::ImageRgba8(buf) => {
+                let (w, h) = buf.dimensions();
+                let out = icc_rgb8_transform(&src, Layout::Rgba, buf.into_raw(), w, h, 4)
+                    .unwrap_or_else(|raw| raw);
+                image::RgbaImage::from_raw(w, h, out)
+                    .map(DynamicImage::ImageRgba8)
+                    .unwrap_or_else(|| DynamicImage::new_rgba8(1, 1))
+            }
+            DynamicImage::ImageRgb16(buf) => {
+                let (w, h) = buf.dimensions();
+                let out = icc_rgb16_transform(&src, Layout::Rgb, buf.into_raw(), w, h, 3)
+                    .unwrap_or_else(|raw| raw);
+                match image::ImageBuffer::from_raw(w, h, out) {
+                    Some(buf) => DynamicImage::ImageRgb16(buf),
+                    None => DynamicImage::new_rgb16(w, h),
+                }
+            }
+            DynamicImage::ImageRgba16(buf) => {
+                let (w, h) = buf.dimensions();
+                let out = icc_rgb16_transform(&src, Layout::Rgba, buf.into_raw(), w, h, 4)
+                    .unwrap_or_else(|raw| raw);
+                match image::ImageBuffer::from_raw(w, h, out) {
+                    Some(buf) => DynamicImage::ImageRgba16(buf),
+                    None => DynamicImage::new_rgba16(w, h),
+                }
+            }
+            other => other,
+        };
+    }
+    if src.color_space == DataColorSpace::Gray {
+        return match img {
+            DynamicImage::ImageLuma8(buf) => {
+                let (w, h) = buf.dimensions();
+                match icc_gray8_transform(&src, buf.into_raw(), w, h, false) {
+                    Ok(out) => match RgbImage::from_raw(w, h, out) {
+                        Some(buf) => DynamicImage::ImageRgb8(buf),
+                        None => DynamicImage::new_rgb8(1, 1),
+                    },
+                    Err(raw) => image::GrayImage::from_raw(w, h, raw)
+                        .map(DynamicImage::ImageLuma8)
+                        .unwrap_or_else(|| DynamicImage::new_luma8(1, 1)),
+                }
+            }
+            DynamicImage::ImageLumaA8(buf) => {
+                let (w, h) = buf.dimensions();
+                match icc_gray8_transform(&src, buf.into_raw(), w, h, true) {
+                    Ok(out) => match image::RgbaImage::from_raw(w, h, out) {
+                        Some(buf) => DynamicImage::ImageRgba8(buf),
+                        None => DynamicImage::new_rgba8(1, 1),
+                    },
+                    Err(raw) => image::GrayAlphaImage::from_raw(w, h, raw)
+                        .map(DynamicImage::ImageLumaA8)
+                        .unwrap_or_else(|| DynamicImage::new_luma_a8(1, 1)),
+                }
+            }
+            DynamicImage::ImageLuma16(buf) => {
+                let (w, h) = buf.dimensions();
+                match icc_gray16_transform(&src, buf.into_raw(), w, h, false) {
+                    Ok(out) => match image::ImageBuffer::from_raw(w, h, out) {
+                        Some(buf) => DynamicImage::ImageRgb16(buf),
+                        None => DynamicImage::new_rgb16(1, 1),
+                    },
+                    Err(raw) => match image::ImageBuffer::from_raw(w, h, raw) {
+                        Some(buf) => DynamicImage::ImageLuma16(buf),
+                        None => DynamicImage::new_luma16(1, 1),
+                    },
+                }
+            }
+            DynamicImage::ImageLumaA16(buf) => {
+                let (w, h) = buf.dimensions();
+                match icc_gray16_transform(&src, buf.into_raw(), w, h, true) {
+                    Ok(out) => match image::ImageBuffer::from_raw(w, h, out) {
+                        Some(buf) => DynamicImage::ImageRgba16(buf),
+                        None => DynamicImage::new_rgba16(1, 1),
+                    },
+                    Err(raw) => match image::ImageBuffer::from_raw(w, h, raw) {
+                        Some(buf) => DynamicImage::ImageLumaA16(buf),
+                        None => DynamicImage::new_luma_a16(1, 1),
+                    },
+                }
+            }
+            other => other,
+        };
+    }
+    img
 }
 
 fn format_name(f: ImageFormat) -> &'static str {
@@ -1322,14 +1807,48 @@ pub(crate) fn read_orientation(bytes: &[u8]) -> u32 {
     read_xmp_orientation(bytes).unwrap_or(1)
 }
 
+fn transpose_rgb8(src: image::RgbImage, anti: bool) -> image::RgbImage {
+    let (w, h) = src.dimensions();
+    let mut out = image::RgbImage::new(h, w);
+    for y in 0..h {
+        for x in 0..w {
+            let p = *src.get_pixel(x, y);
+            let (ox, oy) = if anti { (h - 1 - y, w - 1 - x) } else { (y, x) };
+            out.put_pixel(ox, oy, p);
+        }
+    }
+    out
+}
+
+fn transpose_rgba8(src: image::RgbaImage, anti: bool) -> image::RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut out = image::RgbaImage::new(h, w);
+    for y in 0..h {
+        for x in 0..w {
+            let p = *src.get_pixel(x, y);
+            let (ox, oy) = if anti { (h - 1 - y, w - 1 - x) } else { (y, x) };
+            out.put_pixel(ox, oy, p);
+        }
+    }
+    out
+}
+
 pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     match orientation {
         2 => img.fliph(),
         3 => img.rotate180(),
         4 => img.flipv(),
-        5 => img.rotate90().fliph(),
+        5 => match img {
+            DynamicImage::ImageRgb8(buf) => DynamicImage::ImageRgb8(transpose_rgb8(buf, false)),
+            DynamicImage::ImageRgba8(buf) => DynamicImage::ImageRgba8(transpose_rgba8(buf, false)),
+            other => other.rotate90().fliph(),
+        },
         6 => img.rotate90(),
-        7 => img.rotate90().flipv(),
+        7 => match img {
+            DynamicImage::ImageRgb8(buf) => DynamicImage::ImageRgb8(transpose_rgb8(buf, true)),
+            DynamicImage::ImageRgba8(buf) => DynamicImage::ImageRgba8(transpose_rgba8(buf, true)),
+            other => other.rotate90().flipv(),
+        },
         8 => img.rotate270(),
         _ => img,
     }

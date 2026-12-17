@@ -10,17 +10,32 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 assertBuildFresh(root);
 const base = pathToFileURL(path.join(root, "dist/ImgResizer.html")).href;
 const SEO = JSON.parse(fs.readFileSync(path.join(root, "web/seo.json"), "utf8"));
-const SITE_URL = (process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
+let builtSiteUrl = "";
+try {
+  builtSiteUrl = JSON.parse(fs.readFileSync(path.join(root, "dist/build-meta.json"), "utf8")).siteUrl || "";
+} catch (_) { /* older builds may not have build-meta.json */ }
+const SITE_URL = (builtSiteUrl || process.env.SITE_URL || "https://imgresizer.example.com").replace(/\/+$/, "");
+
+async function waitReady(cdp) {
+  for (let i = 0; i < 100; i++) {
+    let ok = false;
+    try { ok = await cdp.evaluate(`document.documentElement.dataset.appReady === '1' && !!window.I18N`); } catch (_) { ok = false; }
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("page did not become ready");
+}
 
 const cases = [
-  { lang: "zh-CN", htmlLang: "zh-CN", seoLang: "zh-CN", start: "开始处理" },
-  { lang: "en", htmlLang: "en", seoLang: "en", start: "Start processing" },
-  { lang: "es", htmlLang: "es", seoLang: "es", start: "Iniciar procesamiento" },
-  { lang: "fr-FR", htmlLang: "en", seoLang: "en", start: "Start processing" },
+  { lang: "zh-CN", htmlLang: "zh-CN", seoLang: "zh-CN", start: "开始处理", alt: "图片预览", tileLabel: "高清瓦片预览", loading: "显影中…" },
+  { lang: "en", htmlLang: "en", seoLang: "en", start: "Start processing", alt: "Image preview", tileLabel: "HD tile preview", loading: "Developing…" },
+  { lang: "es", htmlLang: "es", seoLang: "es", start: "Iniciar procesamiento", alt: "Vista previa", tileLabel: "Vista previa de teselas HD", loading: "Revelando…" },
+  { lang: "fr-FR", htmlLang: "en", seoLang: "en", start: "Start processing", alt: "Image preview", tileLabel: "HD tile preview", loading: "Developing…" },
 ];
 
 for (const c of cases) {
   const cdp = await launch({ url: base + "?lang=" + encodeURIComponent(c.lang), waitMs: 1800, width: 1366, height: 768 });
+  await waitReady(cdp);
   try {
     const r = await cdp.evaluate(`({
       lang: document.documentElement.lang,
@@ -32,6 +47,16 @@ for (const c of cases) {
       h1: document.querySelector('.hero h1').textContent,
       footer: document.querySelector('.footer span:nth-child(2)').textContent,
       t: window.I18N.t('开始处理'),
+      alt: document.getElementById('lbImg')?.getAttribute('alt') || "",
+      tileLabel: document.getElementById('lb2dCanvas')?.getAttribute('aria-label') || "",
+      loadingLabel: document.getElementById('previewFrame')?.getAttribute('data-loading-label') || "",
+      pseudo: (() => {
+        const el = document.getElementById('previewFrame');
+        el.classList.add('is-loading');
+        const content = getComputedStyle(el, '::after').content;
+        el.classList.remove('is-loading');
+        return content;
+      })(),
       chinese: (document.body.innerText.match(/[\u4e00-\u9fff、]/g) || []).length,
     })`);
     assert.equal(r.lang, c.htmlLang, c.lang + ": html lang");
@@ -40,6 +65,10 @@ for (const c of cases) {
     assert.equal(r.ogLocale, SEO[c.seoLang].ogLocale, c.lang + ": og:locale");
     assert.equal(r.start, c.start, c.lang + ": start button");
     assert.equal(r.t, c.start, c.lang + ": runtime t()");
+    assert.equal(r.alt, c.alt, c.lang + ": translated alt");
+    assert.equal(r.tileLabel, c.tileLabel, c.lang + ": translated tile aria-label");
+    assert.equal(r.loadingLabel, c.loading, c.lang + ": translated loading label attribute");
+    assert.ok(r.pseudo.includes(c.loading), c.lang + ": pseudo-element content translated: " + r.pseudo);
     assert.ok(r.brand && r.h1 && r.footer, c.lang + ": brand/h1/footer rendered");
     assert.ok(!/tojust|rightthe|a ni más/i.test(r.h1), c.lang + ": hero title spacing");
     if (c.htmlLang === "en") {
@@ -62,6 +91,7 @@ for (const c of cases) {
 // Dynamic UI: processing summary and toasts must also be translated.
 {
   const cdp = await launch({ url: base + "?lang=en", waitMs: 2000, width: 1366, height: 768 });
+  await waitReady(cdp);
   try {
     const b64 = (await import("node:fs")).readFileSync(path.join(root, "tests/fixtures/small_300x200.jpg")).toString("base64");
     await cdp.evaluate(`(async () => {
@@ -84,23 +114,55 @@ for (const c of cases) {
     assert.equal(r.stamp, "Done");
     assert.equal(r.chinese, 0, "summary has no Chinese in English mode");
     console.log("dynamic en summary ->", r.stamp, JSON.stringify(r.text));
+
+    // Dynamic inspector preview + EXIF panel must not fall back to Chinese.
+    await cdp.evaluate(`document.querySelector('#thumbGrid .thumb-card .thumb-frame').click()`);
+    for (let i = 0; i < 80; i++) {
+      const ready = await cdp.evaluate(`(() => { const it = window.__imgresizer.state.items.find(x => x.id === window.__imgresizer.state.activeId); const img = document.getElementById('previewImg'); return !!(it && it.exif && it.exif.state === 'done' && !img.hidden && img.complete && img.naturalWidth > 0); })()`);
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const panel = await cdp.evaluate(`({
+      exifZh: (document.getElementById('exifBody').innerText.match(/[\u4e00-\u9fff]/g) || []).length,
+      infoZh: (document.getElementById('previewInfo').innerText.match(/[\u4e00-\u9fff]/g) || []).length,
+      exifText: document.getElementById('exifBody').innerText.slice(0, 120),
+    })`);
+    assert.equal(panel.exifZh, 0, "dynamic EXIF panel has no Chinese in English mode: " + panel.exifText);
+    assert.equal(panel.infoZh, 0, "dynamic preview info has no Chinese in English mode");
+
+    // Dynamic lightbox caption/controls in English.
+    await cdp.evaluate(`(() => { const it = window.__imgresizer.state.items[0]; window.__imgresizer.openLightbox(it.id); })()`);
+    for (let i = 0; i < 60; i++) {
+      const ready = await cdp.evaluate(`!document.getElementById('lightbox').hidden && document.getElementById('lbCaption').textContent.length > 0`);
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const lb = await cdp.evaluate(`({
+      zh: (document.querySelector('.lb-shell').innerText.match(/[\u4e00-\u9fff]/g) || []).length,
+      caption: document.getElementById('lbCaption').textContent,
+    })`);
+    assert.equal(lb.zh, 0, "dynamic lightbox has no Chinese in English mode: " + lb.caption);
+    await cdp.evaluate(`window.__imgresizer.closeLightbox()`);
   } finally { cdp.close(); }
 }
 
 // No override: must follow navigator.language with en fallback.
-{
-  const cdp = await launch({ url: base, waitMs: 1600, width: 1366, height: 768 });
+for (const suffix of ["", "?lang=auto"]) {
+  const cdp = await launch({ url: base + suffix, waitMs: 1600, width: 1366, height: 768 });
+  await waitReady(cdp);
   try {
-    const r = await cdp.evaluate(`({ nav: navigator.language, lang: document.documentElement.lang })`);
+    const r = await cdp.evaluate(`({ nav: navigator.language, lang: document.documentElement.lang, active: document.querySelector('#langSeg button.active')?.dataset.lang || "" })`);
     const expected = String(r.nav).toLowerCase().startsWith("zh") ? "zh-CN"
       : String(r.nav).toLowerCase().startsWith("es") ? "es" : "en";
-    assert.equal(r.lang, expected, "auto language follows navigator.language");
-    console.log("auto ->", r.nav, r.lang);
+    assert.equal(r.lang, expected, (suffix || "no override") + ": auto language follows navigator.language");
+    assert.equal(r.active, "auto", (suffix || "no override") + ": AUTO button active");
+    console.log("auto", suffix || "(none)", "->", r.nav, r.lang);
   } finally { cdp.close(); }
 }
 // Manual switcher: clicking a language button persists and reloads; AUTO clears it.
 {
   const cdp = await launch({ url: base, waitMs: 1600, width: 1366, height: 768 });
+  await waitReady(cdp);
   try {
     const initial = await cdp.evaluate(`document.documentElement.lang`);
     const target = initial === "en" ? "es" : "en";
@@ -168,6 +230,7 @@ for (const [rel, lang] of [["index.html", "zh-CN"], ["en/index.html", "en"], ["e
 // Localized pages: forced language beats browser auto-detect, and the switcher navigates between locale URLs.
 {
   const cdp = await launch({ url: pathToFileURL(path.join(root, "dist/en/index.html")).href, waitMs: 1600, width: 1366, height: 768 });
+  await waitReady(cdp);
   try {
     const r = await cdp.evaluate(`({
       lang: document.documentElement.lang,
@@ -195,6 +258,32 @@ for (const [rel, lang] of [["index.html", "zh-CN"], ["en/index.html", "en"], ["e
     assert.equal(es.title, SEO.es.title, "es page: title");
     assert.equal(es.desc, SEO.es.description, "es page: description");
     console.log("localized nav -> en -> es ok");
+  } finally { cdp.close(); }
+}
+// Forced static language pages must ignore conflicting ?lang= overrides so
+// DOM language, SEO metadata and the active switcher button stay in sync.
+{
+  const cdp = await launch({
+    url: pathToFileURL(path.join(root, "dist/en/index.html")).href + "?lang=zh-CN",
+    waitMs: 1600,
+    width: 1366,
+    height: 768,
+  });
+  await waitReady(cdp);
+  try {
+    const r = await cdp.evaluate(`({
+      lang: document.documentElement.lang,
+      title: document.title,
+      active: document.querySelector('#langSeg button.active')?.dataset.lang,
+      start: document.getElementById('startLabel').textContent,
+      alt: document.getElementById('lbImg')?.getAttribute('alt') || "",
+    })`);
+    assert.equal(r.lang, "en", "forced en page ignores ?lang=zh-CN");
+    assert.equal(r.title, SEO.en.title, "forced en page keeps en title");
+    assert.equal(r.active, "en", "forced en page keeps en active button");
+    assert.equal(r.start, "Start processing", "forced en page keeps en start label");
+    assert.equal(r.alt, "Image preview", "forced en page keeps en alt");
+    console.log("forced page override guard ok");
   } finally { cdp.close(); }
 }
 console.log("i18n smoke test passed");

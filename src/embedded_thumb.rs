@@ -36,6 +36,7 @@ fn extract_from_jpeg(input: &[u8]) -> Option<EmbeddedThumb> {
     let mut orientation = 1u32;
     let mut orientation_seen = false;
     let mut thumb: Option<EmbeddedThumb> = None;
+    let mut thumb_needs_main_orientation = false;
 
     while pos + 2 <= input.len() {
         if input[pos] != 0xFF {
@@ -66,13 +67,20 @@ fn extract_from_jpeg(input: &[u8]) -> Option<EmbeddedThumb> {
         let payload = &input[pos + 2..pos + seg_len];
         if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
             if let Some(res) = extract_from_tiff(&payload[6..]) {
-                if !orientation_seen && res.orientation != 0 {
-                    orientation = res.orientation;
-                    orientation_seen = true;
+                if !orientation_seen {
+                    if let Some(o) = res.orientation {
+                        if (1..=8).contains(&o) {
+                            orientation = o;
+                            orientation_seen = true;
+                        }
+                    }
                 }
                 if thumb.is_none() {
                     if let Some(t) = res.thumb {
+                        // extract_from_tiff already resolved the thumbnail's
+                        // own IFD orientation (falling back to IFD0).
                         thumb = Some(t);
+                        thumb_needs_main_orientation = false;
                     }
                 }
             }
@@ -80,6 +88,7 @@ fn extract_from_jpeg(input: &[u8]) -> Option<EmbeddedThumb> {
             if thumb.is_none() {
                 if let Some(jpg) = parse_photoshop_resources(&payload[14..]) {
                     thumb = make_thumb(jpg, 1, "photoshop");
+                    thumb_needs_main_orientation = thumb.is_some();
                 }
             }
         }
@@ -87,7 +96,9 @@ fn extract_from_jpeg(input: &[u8]) -> Option<EmbeddedThumb> {
     }
 
     if let Some(mut t) = thumb {
-        t.orientation = orientation;
+        if thumb_needs_main_orientation {
+            t.orientation = orientation;
+        }
         Some(t)
     } else {
         None
@@ -96,7 +107,7 @@ fn extract_from_jpeg(input: &[u8]) -> Option<EmbeddedThumb> {
 
 struct TiffExtract {
     thumb: Option<EmbeddedThumb>,
-    orientation: u32,
+    orientation: Option<u32>,
 }
 
 fn extract_from_tiff(data: &[u8]) -> Option<TiffExtract> {
@@ -105,12 +116,12 @@ fn extract_from_tiff(data: &[u8]) -> Option<TiffExtract> {
     let primary = reader.ifd(first_offset)?;
     let orientation = primary
         .orientation
-        .filter(|v| (1..=8).contains(v))
-        .unwrap_or(1);
+        .filter(|v| (1..=8).contains(v));
+    let orientation_val = orientation.unwrap_or(1);
     let main_w = primary.width.unwrap_or(0);
     let main_h = primary.height.unwrap_or(0);
 
-    if let Some(thumb) = candidate_from_ifd(&reader, &primary, true, orientation, main_w, main_h) {
+    if let Some(thumb) = candidate_from_ifd(&reader, &primary, true, orientation_val, main_w, main_h) {
         return Some(TiffExtract {
             thumb: Some(thumb),
             orientation,
@@ -139,7 +150,7 @@ fn extract_from_tiff(data: &[u8]) -> Option<TiffExtract> {
             continue;
         };
         if let Some(thumb) =
-            candidate_from_ifd(&reader, &ifd, false, orientation, main_w, main_h)
+            candidate_from_ifd(&reader, &ifd, false, orientation_val, main_w, main_h)
         {
             return Some(TiffExtract {
                 thumb: Some(thumb),
@@ -171,10 +182,23 @@ fn candidate_from_ifd(
     main_w: u32,
     main_h: u32,
 ) -> Option<EmbeddedThumb> {
+    // A secondary IFD explicitly marked as a full-size page (NewSubfileType
+    // bit 0 clear) is another document page, not a reduced thumbnail.
+    if !is_primary {
+        if let Some(st) = ifd.subfile_type {
+            if (st & 1) == 0 {
+                return None;
+            }
+        }
+    }
+    let thumb_orientation = ifd
+        .orientation
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(orientation);
     if let (Some(off), Some(len)) = (ifd.jpeg_offset, ifd.jpeg_len) {
         if len > 0 && len <= MAX_THUMB_BYTES as u64 {
             if let Some(slice) = slice_at(reader.data, off, len) {
-                if let Some(t) = make_thumb(slice.to_vec(), orientation, "exif") {
+                if let Some(t) = make_thumb(slice.to_vec(), thumb_orientation, "exif") {
                     return Some(t);
                 }
             }
@@ -183,7 +207,7 @@ fn candidate_from_ifd(
     if let Some((off, len)) = ifd.photoshop {
         if let Some(slice) = slice_at(reader.data, off as u64, len as u64) {
             if let Some(jpg) = parse_photoshop_resources(slice) {
-                if let Some(t) = make_thumb(jpg, orientation, "photoshop") {
+                if let Some(t) = make_thumb(jpg, thumb_orientation, "photoshop") {
                     return Some(t);
                 }
             }
@@ -195,9 +219,22 @@ fn candidate_from_ifd(
         if len > 0 && len <= MAX_THUMB_BYTES as u64 {
             if let Some(slice) = slice_at(reader.data, off, len) {
                 if slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    if let Some(t) = make_thumb(slice.to_vec(), orientation, "ifd") {
-                        let fits = (main_w == 0 || t.width <= main_w)
-                            && (main_h == 0 || t.height <= main_h);
+                    if let Some(t) = make_thumb(slice.to_vec(), thumb_orientation, "ifd") {
+                        let (disp_w, disp_h) = if (5..=8).contains(&orientation) {
+                            (main_h, main_w)
+                        } else {
+                            (main_w, main_h)
+                        };
+                        // Compare display-space dimensions: both the main
+                        // image and the thumbnail may carry their own EXIF
+                        // orientation.
+                        let (thumb_w, thumb_h) = if (5..=8).contains(&thumb_orientation) {
+                            (t.height, t.width)
+                        } else {
+                            (t.width, t.height)
+                        };
+                        let fits = (disp_w == 0 || thumb_w <= disp_w)
+                            && (disp_h == 0 || thumb_h <= disp_h);
                         if fits {
                             return Some(t);
                         }
@@ -239,15 +276,65 @@ fn make_thumb(mut bytes: Vec<u8>, orientation: u32, source: &'static str) -> Opt
 }
 
 fn find_jpeg_end(data: &[u8]) -> Option<usize> {
-    if data.len() < 4 {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
     }
-    let mut i = data.len() - 1;
-    while i > 1 {
-        if data[i - 1] == 0xFF && data[i] == 0xD9 {
-            return Some(i + 1);
+    let mut i = 2usize;
+    'markers: while i < data.len() {
+        if data[i] != 0xFF {
+            return None;
         }
-        i -= 1;
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            return None;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 {
+            return Some(i);
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            return None;
+        }
+        i += seg_len;
+        if marker == 0xDA {
+            // Entropy-coded scan: skip stuffed bytes (FF 00) and restart
+            // markers (FF D0..D7). The next real marker resumes the marker
+            // parser, so FF D9 inside APP/COM segment payloads never ends the
+            // JPEG early.
+            loop {
+                if i >= data.len() {
+                    return None;
+                }
+                if data[i] != 0xFF {
+                    i += 1;
+                    continue;
+                }
+                let marker_pos = i;
+                while i < data.len() && data[i] == 0xFF {
+                    i += 1;
+                }
+                if i >= data.len() {
+                    return None;
+                }
+                let next = data[i];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    i += 1;
+                    continue;
+                }
+                i = marker_pos;
+                continue 'markers;
+            }
+        }
     }
     None
 }
@@ -381,11 +468,11 @@ fn extract_jpeg_from_resource(block: &[u8]) -> Option<Vec<u8>> {
     let scan = block.len().min(4096);
     for i in 0..scan.saturating_sub(3) {
         if block[i] == 0xFF && block[i + 1] == 0xD8 && block[i + 2] == 0xFF {
-            // Stop at the first EOI instead of copying arbitrary trailing
-            // Photoshop resource bytes into the thumbnail blob.
+            // Stop at the JPEG EOI marker (marker-aware, so FF D9 inside a
+            // segment payload is not mistaken for the end) instead of copying
+            // arbitrary trailing Photoshop resource bytes.
             let tail = &block[i..];
-            let eoi = tail.windows(2).rposition(|w| w == [0xFF, 0xD9]).map(|p| p + 2);
-            let end = eoi.unwrap_or(tail.len()).min(MAX_THUMB_BYTES);
+            let end = find_jpeg_end(tail).unwrap_or(tail.len()).min(MAX_THUMB_BYTES);
             if end < 4 { continue; }
             let candidate = tail[..end].to_vec();
             if jpeg_dimensions(&candidate).is_some() {
@@ -406,6 +493,7 @@ struct IfdInfo {
     width: Option<u32>,
     height: Option<u32>,
     orientation: Option<u32>,
+    subfile_type: Option<u64>,
     jpeg_offset: Option<u64>,
     jpeg_len: Option<u64>,
     photoshop: Option<(usize, usize)>,
@@ -534,6 +622,7 @@ impl<'a> TiffReader<'a> {
             width: None,
             height: None,
             orientation: None,
+            subfile_type: None,
             jpeg_offset: None,
             jpeg_len: None,
             photoshop: None,
@@ -580,12 +669,13 @@ impl<'a> TiffReader<'a> {
             }
             let bytes = &self.data[data_off..data_off + bytes_len];
             match tag {
-                256 => info.width = self.first_numeric(bytes, typ, count_v).map(|v| v as u32),
-                257 => info.height = self.first_numeric(bytes, typ, count_v).map(|v| v as u32),
+                254 => info.subfile_type = self.first_numeric(bytes, typ, count_v),
+                256 => info.width = self.first_numeric(bytes, typ, count_v).and_then(|v| u32::try_from(v).ok()),
+                257 => info.height = self.first_numeric(bytes, typ, count_v).and_then(|v| u32::try_from(v).ok()),
                 274 => {
                     info.orientation = self
                         .first_numeric(bytes, typ, count_v)
-                        .map(|v| v as u32)
+                        .and_then(|v| u32::try_from(v).ok())
                         .filter(|v| (1..=8).contains(v));
                 }
                 513 => info.jpeg_offset = self.first_numeric(bytes, typ, count_v),

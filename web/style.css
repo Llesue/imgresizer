@@ -10,7 +10,7 @@
   --ink: #17150f;
   --ink-2: #353026;
   --ink-3: #6c6455;
-  --ink-4: #766e60;
+  --ink-4: #6b6355;
   --line: rgba(23, 21, 15, 0.13);
   --line-2: rgba(23, 21, 15, 0.28);
   --line-strong: rgba(23, 21, 15, 0.72);
@@ -21,7 +21,7 @@
   --teal-soft: rgba(29, 91, 85, 0.1);
   --gold: #c99a2e;
   --danger: #b3261e;
-  --font-display: "Fraunces", "Noto Serif SC", "Songti SC", "SimSun", serif;
+  --font-display: "Fraunces", "NotoSerifSCSub", "Noto Serif SC", "Songti SC", "SimSun", serif;
   --font-body: "IBMPlexSans", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
   --font-mono: "IBMPlexMono", "JetBrains Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
 }
@@ -1004,7 +1004,7 @@ button {
   margin: 7px 0 0;
   accent-color: var(--accent);
   cursor: pointer;
-  height: 20px;
+  height: 24px;
 }
 
 #qualityRange:disabled {
@@ -1047,8 +1047,8 @@ button {
 }
 
 .color-field input[type="color"] {
-  width: 26px;
-  height: 22px;
+  width: 30px;
+  height: 26px;
   padding: 0;
   border: 1px solid var(--ink);
   border-radius: 2px;
@@ -1160,7 +1160,7 @@ button {
 .btn-primary:hover:not(:disabled) {
   transform: translate(-2px, -2px);
   box-shadow: 6px 6px 0 var(--ink);
-  background: #ec5436;
+  background: var(--accent-deep);
 }
 
 .btn-primary:active:not(:disabled) {
@@ -1364,6 +1364,8 @@ button {
 .stage-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 7px;
   flex: none;
 }
@@ -1870,8 +1872,8 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   cursor: pointer;
   vertical-align: middle;
 }
@@ -2171,11 +2173,11 @@ button {
 
 .thumb-check {
   position: absolute;
-  top: 6px;
-  left: 6px;
+  top: 4px;
+  left: 4px;
   z-index: 3;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 2px;
   background: rgba(250, 246, 238, 0.9);
   box-shadow: 0 0 0 1px var(--line-2);
@@ -2493,7 +2495,7 @@ button {
 }
 
 .preview-frame.is-loading::after {
-  content: "显影中…";
+  content: attr(data-loading-label);
   position: absolute;
   bottom: 10px;
   left: 50%;
@@ -3012,7 +3014,7 @@ button {
   }
   #qualityRange {
     margin-top: 2px;
-    height: 16px;
+    height: 24px;
   }
   .bg-row {
     margin-top: 7px;
@@ -3156,6 +3158,7 @@ button {
   }
   .stage-actions {
     width: 100%;
+    justify-content: flex-start;
   }
   .ledger th.col-size,
   .ledger td.col-size {
@@ -3483,7 +3486,7 @@ button {
 }
 
 .summary-btn:hover:not(:disabled) {
-  background: #ec5436;
+  background: var(--accent-deep);
 }
 
 .summary-btn-ghost {

@@ -10,12 +10,14 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use image::codecs::png::CompressionType;
+use image::ExtendedColorType;
 use moxcms::{
-    ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformOptions,
+    ColorProfile, DataColorSpace, Layout, Transform16BitExecutor, Transform8BitExecutor,
+    TransformExecutor, TransformOptions,
 };
 use serde_json::{json, Value};
+use tiff::decoder::ifd::Value as TiffValue;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 use tiff::{ColorType, TiffResult};
@@ -94,6 +96,11 @@ impl ColorMode {
     }
 }
 
+enum IccTransform {
+    Bit8(Arc<Transform8BitExecutor>),
+    Bit16(Arc<Transform16BitExecutor>),
+}
+
 struct TiffSpec {
     raw_w: usize,
     raw_h: usize,
@@ -101,11 +108,86 @@ struct TiffSpec {
     depth: u16,
     decoder_samples: usize,
     associated_alpha: bool,
-    cmyk_icc: Option<Arc<Transform8BitExecutor>>,
-    rgb_icc: Option<Arc<Transform8BitExecutor>>,
+    cmyk_icc: Option<IccTransform>,
+    rgb_icc: Option<IccTransform>,
+    gray_icc: Option<IccTransform>,
+    ycbcr_coeffs: [f32; 3],
+    ycbcr_ref_bw: [f32; 6],
 }
 
-fn load_cmyk_icc(decoder: &mut TiffDecoder<'_>) -> Result<Option<Arc<Transform8BitExecutor>>, String> {
+#[allow(deprecated)]
+fn tiff_value_number(value: &TiffValue) -> Option<f64> {
+    match value {
+        TiffValue::Byte(v) => Some(*v as f64),
+        TiffValue::Short(v) => Some(*v as f64),
+        TiffValue::SignedByte(v) => Some(*v as f64),
+        TiffValue::SignedShort(v) => Some(*v as f64),
+        TiffValue::Signed(v) => Some(*v as f64),
+        TiffValue::SignedBig(v) => Some(*v as f64),
+        TiffValue::Unsigned(v) => Some(*v as f64),
+        TiffValue::UnsignedBig(v) => Some(*v as f64),
+        TiffValue::Float(v) => Some(*v as f64),
+        TiffValue::Double(v) => Some(*v),
+        TiffValue::Rational(num, den) if *den != 0 => Some(*num as f64 / *den as f64),
+        TiffValue::RationalBig(num, den) if *den != 0 => Some(*num as f64 / *den as f64),
+        TiffValue::SRational(num, den) if *den != 0 => Some(*num as f64 / *den as f64),
+        TiffValue::SRationalBig(num, den) if *den != 0 => Some(*num as f64 / *den as f64),
+        _ => None,
+    }
+}
+
+fn tiff_value_numbers(value: &TiffValue) -> Option<Vec<f64>> {
+    match value {
+        TiffValue::List(items) => items.iter().map(tiff_value_number).collect(),
+        other => tiff_value_number(other).map(|v| vec![v]),
+    }
+}
+
+fn load_ycbcr_params(
+    decoder: &mut TiffDecoder<'_>,
+    depth: u16,
+) -> ([f32; 3], [f32; 6]) {
+    let mut coeffs = [0.299f32, 0.587, 0.114];
+    if let Ok(Some(value)) = decoder.find_tag(Tag::Unknown(529)) {
+        if let Some(v) = tiff_value_numbers(&value) {
+            if v.len() >= 3
+                && v[..3].iter().all(|x| x.is_finite() && *x > 0.0 && *x < 1.0)
+            {
+                let sum = v[0] + v[1] + v[2];
+                if sum.is_finite() && sum > 0.0 && (sum - 1.0).abs() < 0.05 {
+                    coeffs = [v[0] as f32, v[1] as f32, v[2] as f32];
+                }
+            }
+        }
+    }
+    let max_code = if depth >= 16 { 65535.0 } else { 255.0 };
+    let scale = if depth >= 16 { 255.0 / 65535.0 } else { 1.0 };
+    let defaults = [0.0f32, 255.0, 128.0, 255.0, 128.0, 255.0];
+    let mut ref_bw = defaults;
+    if let Ok(Some(value)) = decoder.find_tag(Tag::Unknown(532)) {
+        if let Some(v) = tiff_value_numbers(&value) {
+            if v.len() >= 6
+                && v[..6].iter().all(|x| x.is_finite())
+                && [[0usize, 1], [2, 3], [4, 5]]
+                    .iter()
+                    .all(|p| (v[p[1]] - v[p[0]]).abs() > 1e-6)
+                && v[..6].iter().all(|x| *x >= 0.0 && *x <= max_code)
+            {
+                for i in 0..6 {
+                    ref_bw[i] = (v[i] * scale) as f32;
+                }
+            }
+        }
+    }
+    (coeffs, ref_bw)
+}
+
+fn load_icc_transform(
+    decoder: &mut TiffDecoder<'_>,
+    expected: DataColorSpace,
+    src_layout: Layout,
+    depth: u16,
+) -> Result<Option<IccTransform>, String> {
     let Some(value) = decoder.find_tag(Tag::IccProfile).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
@@ -115,40 +197,39 @@ fn load_cmyk_icc(decoder: &mut TiffDecoder<'_>) -> Result<Option<Arc<Transform8B
     }
     let src = ColorProfile::new_from_slice(&bytes)
         .map_err(|e| format!("ICC 解析失败：{e}"))?;
-    if src.color_space != DataColorSpace::Cmyk {
+    if src.color_space != expected {
         return Ok(None);
     }
     let dst = ColorProfile::new_srgb();
-    let transform = src.create_transform_8bit(
-        Layout::Rgba,
-        &dst,
-        Layout::Rgb,
-        TransformOptions::default(),
-    ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
-    Ok(Some(transform))
+    if depth >= 16 {
+        let transform = src.create_transform_16bit(
+            src_layout,
+            &dst,
+            Layout::Rgb,
+            TransformOptions::default(),
+        ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
+        Ok(Some(IccTransform::Bit16(transform)))
+    } else {
+        let transform = src.create_transform_8bit(
+            src_layout,
+            &dst,
+            Layout::Rgb,
+            TransformOptions::default(),
+        ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
+        Ok(Some(IccTransform::Bit8(transform)))
+    }
 }
 
-fn load_rgb_icc(decoder: &mut TiffDecoder<'_>) -> Result<Option<Arc<Transform8BitExecutor>>, String> {
-    let Some(value) = decoder.find_tag(Tag::IccProfile).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    let bytes = value.into_u8_vec().map_err(|e| format!("ICC 数据读取失败：{e}"))?;
-    if bytes.len() < 128 {
-        return Err("ICC 配置过短".into());
-    }
-    let src = ColorProfile::new_from_slice(&bytes)
-        .map_err(|e| format!("ICC 解析失败：{e}"))?;
-    if src.color_space != DataColorSpace::Rgb {
-        return Ok(None);
-    }
-    let dst = ColorProfile::new_srgb();
-    let transform = src.create_transform_8bit(
-        Layout::Rgb,
-        &dst,
-        Layout::Rgb,
-        TransformOptions::default(),
-    ).map_err(|e| format!("ICC 转换创建失败：{e}"))?;
-    Ok(Some(transform))
+fn load_cmyk_icc(decoder: &mut TiffDecoder<'_>, depth: u16) -> Result<Option<IccTransform>, String> {
+    load_icc_transform(decoder, DataColorSpace::Cmyk, Layout::Rgba, depth)
+}
+
+fn load_rgb_icc(decoder: &mut TiffDecoder<'_>, depth: u16) -> Result<Option<IccTransform>, String> {
+    load_icc_transform(decoder, DataColorSpace::Rgb, Layout::Rgb, depth)
+}
+
+fn load_gray_icc(decoder: &mut TiffDecoder<'_>, depth: u16) -> Result<Option<IccTransform>, String> {
+    load_icc_transform(decoder, DataColorSpace::Gray, Layout::Gray, depth)
 }
 
 fn detect_spec(
@@ -233,14 +314,24 @@ fn detect_spec(
         return Err("缺少透明通道样本".into());
     }
     let cmyk_icc = if matches!(mode, ColorMode::Cmyk | ColorMode::CmykA) {
-        load_cmyk_icc(decoder).map_err(|e| format!("ICC 配置无效：{e}"))?
+        load_cmyk_icc(decoder, depth).map_err(|e| format!("ICC 配置无效：{e}"))?
     } else {
         None
     };
     let rgb_icc = if matches!(mode, ColorMode::Rgb | ColorMode::Rgba) {
-        load_rgb_icc(decoder).map_err(|e| format!("ICC 配置无效：{e}"))?
+        load_rgb_icc(decoder, depth).map_err(|e| format!("ICC 配置无效：{e}"))?
     } else {
         None
+    };
+    let gray_icc = if matches!(mode, ColorMode::Gray | ColorMode::GrayA) {
+        load_gray_icc(decoder, depth).map_err(|e| format!("ICC 配置无效：{e}"))?
+    } else {
+        None
+    };
+    let (ycbcr_coeffs, ycbcr_ref_bw) = if mode == ColorMode::YCbCr {
+        load_ycbcr_params(decoder, depth)
+    } else {
+        ([0.299, 0.587, 0.114], [0.0, 255.0, 128.0, 255.0, 128.0, 255.0])
     };
 
     Ok(TiffSpec {
@@ -252,6 +343,9 @@ fn detect_spec(
         associated_alpha: associated_alpha && mode.has_alpha(),
         cmyk_icc,
         rgb_icc,
+        gray_icc,
+        ycbcr_coeffs,
+        ycbcr_ref_bw,
     })
 }
 
@@ -506,6 +600,7 @@ pub fn process_tiff_tiles_range(
     tile_size: u32,
     quality: u8,
     tile_row_range: Option<(u32, u32)>,
+    tile_col_range: Option<(u32, u32)>,
 ) -> Result<TileBundle, CoreError> {
     let Some((row_a, row_b)) = tile_row_range else {
         return process_tiff_tiles(input, tile_size, quality);
@@ -514,6 +609,11 @@ pub fn process_tiff_tiles_range(
     // full-bundle fallback path can hide the error.
     if row_a >= row_b {
         return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
+    }
+    if let Some((ca, cb)) = tile_col_range {
+        if ca >= cb {
+            return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
+        }
     }
     let mut decoder = new_decoder(input).map_err(decode_err_detail)?;
     let (raw_w, raw_h) = decoder.dimensions().map_err(decode_err_detail)?;
@@ -546,6 +646,14 @@ pub fn process_tiff_tiles_range(
     if ty1 <= ty0 {
         return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
     }
+    let col_count = in_w.div_ceil(tile);
+    let (tx0, tx1) = match tile_col_range {
+        Some((a, b)) => ((a as usize).min(col_count), (b as usize).min(col_count)),
+        None => (0, col_count),
+    };
+    if tx1 <= tx0 {
+        return Err(CoreError::new("invalid_range", "无效的瓦片范围"));
+    }
     let band_y0 = ty0 * tile;
     let band_y1 = ((ty1 * tile).min(in_h)).max(band_y0 + 1);
     let raw_pixels = raw_w as u64 * raw_h as u64;
@@ -572,6 +680,8 @@ pub fn process_tiff_tiles_range(
         transposed,
     )?;
     sink.band_start = band_y0;
+    sink.col_tx0 = tx0;
+    sink.col_tx1 = tx1;
     let spec_for_chunks = spec;
     let strip_count = decoder.strip_count().map_err(decode_err_detail)?;
     precheck_chunk_budget(&mut decoder, &spec_for_chunks, strip_count)?;
@@ -615,6 +725,66 @@ pub fn process_tiff_tiles_range(
     Ok(bundle)
 }
 
+struct IccScratch {
+    u8_in: Vec<u8>,
+    u8_out: Vec<u8>,
+    u16_in: Vec<u16>,
+    u16_out: Vec<u16>,
+}
+
+impl IccScratch {
+    fn new(spec: &TiffSpec, width: usize) -> Result<Self, CoreError> {
+        let mut scratch = IccScratch {
+            u8_in: Vec::new(),
+            u8_out: Vec::new(),
+            u16_in: Vec::new(),
+            u16_out: Vec::new(),
+        };
+        let active = [
+            spec.cmyk_icc.as_ref(),
+            spec.rgb_icc.as_ref(),
+            spec.gray_icc.as_ref(),
+        ];
+        let need8 = active
+            .iter()
+            .flatten()
+            .any(|t| matches!(t, IccTransform::Bit8(_)));
+        let need16 = active
+            .iter()
+            .flatten()
+            .any(|t| matches!(t, IccTransform::Bit16(_)));
+        if need8 {
+            let in_len = width
+                .checked_mul(4)
+                .ok_or_else(|| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            let out_len = width
+                .checked_mul(3)
+                .ok_or_else(|| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u8_in.try_reserve_exact(in_len)
+                .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u8_in.resize(in_len, 0u8);
+            scratch.u8_out.try_reserve_exact(out_len)
+                .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u8_out.resize(out_len, 0u8);
+        }
+        if need16 {
+            let in_len = width
+                .checked_mul(4)
+                .ok_or_else(|| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            let out_len = width
+                .checked_mul(3)
+                .ok_or_else(|| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u16_in.try_reserve_exact(in_len)
+                .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u16_in.resize(in_len, 0u16);
+            scratch.u16_out.try_reserve_exact(out_len)
+                .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
+            scratch.u16_out.resize(out_len, 0u16);
+        }
+        Ok(scratch)
+    }
+}
+
 fn process_strips_band(
     decoder: &mut TiffDecoder<'_>,
     spec: &TiffSpec,
@@ -631,28 +801,7 @@ fn process_strips_band(
         .map_err(|_| decode_err("TIFF 行缓冲区内存不足"))?;
     raw_rgba.resize(row_len, 0.0f32);
     let scratch_width = raw_w;
-    let need_cmyk_icc =
-        spec.cmyk_icc.is_some() && matches!(spec.mode, ColorMode::Cmyk | ColorMode::CmykA);
-    let need_rgb_icc =
-        spec.rgb_icc.is_some() && matches!(spec.mode, ColorMode::Rgb | ColorMode::Rgba);
-    let mut cmyk_scratch = if need_cmyk_icc || need_rgb_icc {
-        let mut v = Vec::new();
-        v.try_reserve_exact(scratch_width.saturating_mul(4))
-            .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
-        v.resize(scratch_width.saturating_mul(4), 0u8);
-        v
-    } else {
-        Vec::new()
-    };
-    let mut rgb_scratch = if need_cmyk_icc || need_rgb_icc {
-        let mut v = Vec::new();
-        v.try_reserve_exact(scratch_width.saturating_mul(3))
-            .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
-        v.resize(scratch_width.saturating_mul(3), 0u8);
-        v
-    } else {
-        Vec::new()
-    };
+    let mut icc_scratch = IccScratch::new(spec, scratch_width)?;
     let strip_count = decoder.strip_count().map_err(decode_err_detail)?;
     if strip_count == 0 {
         return Err(decode_err("TIFF 条带数量为 0"));
@@ -676,13 +825,7 @@ fn process_strips_band(
         let ly0 = band_y0.saturating_sub(strip_y0);
         let ly1 = (band_y1 - strip_y0).min(dh);
         for ly in ly0..ly1 {
-            chunk.convert_row(
-                ly,
-                spec,
-                &mut raw_rgba,
-                &mut cmyk_scratch,
-                &mut rgb_scratch,
-            )?;
+            chunk.convert_row(ly, spec, &mut raw_rgba, &mut icc_scratch)?;
             pipeline.process_raw_row(&raw_rgba);
         }
     }
@@ -745,27 +888,21 @@ fn encode_output(
             Ok(("encoded", out))
         }
         "png" => {
-            let mut out = Vec::new();
-            let compression = match opts.png_compression.as_str() {
-                "fast" => CompressionType::Fast,
-                "best" => CompressionType::Best,
-                _ => CompressionType::Default,
-            };
             let color = match sink_mode {
                 SinkMode::PngRgba => ExtendedColorType::Rgba8,
                 _ => ExtendedColorType::Rgb8,
             };
-            let encoder = PngEncoder::new_with_quality(
-                &mut out,
-                compression,
-                FilterType::Adaptive,
-            );
-            encoder
-                .write_image(&data, out_w, out_h, color)
-                .map_err(|e| {
-                    CoreError::new("encode_failed", format!("PNG 编码失败：{e}"))
-                        .with_args(json!({ "detail": e.to_string() }))
-                })?;
+            let out = crate::encode_png_with_level(
+                &data,
+                out_w,
+                out_h,
+                color,
+                &opts.png_compression,
+            )
+            .map_err(|e| {
+                CoreError::new("encode_failed", format!("PNG 编码失败：{e}"))
+                    .with_args(json!({ "detail": e }))
+            })?;
             Ok(("encoded", out))
         }
         "webp" => Ok(("rgba", data)),
@@ -819,7 +956,15 @@ struct AxisResampler {
 }
 
 impl AxisResampler {
-    fn new(in_len: usize, out_len: usize, k: usize) -> Self {
+    fn try_zeroed<T: Clone>(len: usize, value: T, label: &'static str) -> Result<Vec<T>, CoreError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|_| CoreError::new("output_too_large", format!("{label}缓冲区内存不足")))?;
+        v.resize(len, value);
+        Ok(v)
+    }
+
+    fn new(in_len: usize, out_len: usize, k: usize) -> Result<Self, CoreError> {
         let mode = if in_len == out_len {
             AxisMode::Equal
         } else if in_len < out_len {
@@ -831,9 +976,9 @@ impl AxisResampler {
         let mut up_frac = Vec::new();
         let mut up_need = Vec::new();
         if mode == AxisMode::Upscale {
-            up_i0.reserve(out_len);
-            up_frac.reserve(out_len);
-            up_need.reserve(out_len);
+            up_i0.try_reserve_exact(out_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            up_frac.try_reserve_exact(out_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            up_need.try_reserve_exact(out_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
             for j in 0..out_len {
                 let src = ((j as f64 + 0.5) * in_len as f64 / out_len as f64 - 0.5)
                     .clamp(0.0, (in_len - 1) as f64);
@@ -851,7 +996,10 @@ impl AxisResampler {
             }
         }
         let (acc0, acc1) = if mode == AxisMode::Downscale {
-            (vec![0.0f32; k], vec![0.0f32; k])
+            (
+                Self::try_zeroed(k, 0.0f32, "缩放")?,
+                Self::try_zeroed(k, 0.0f32, "缩放")?,
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -866,10 +1014,10 @@ impl AxisResampler {
             // Precompute area weights once per row dimension instead of doing
             // f64 division per input pixel on every row.
             let scale = in_len as f64 / out_len as f64;
-            down_j0.reserve(in_len);
-            down_w0.reserve(in_len);
-            down_w1.reserve(in_len);
-            let mut sums = vec![0.0f32; out_len];
+            down_j0.try_reserve_exact(in_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            down_w0.try_reserve_exact(in_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            down_w1.try_reserve_exact(in_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            let mut sums = Self::try_zeroed(out_len, 0.0f32, "缩放")?;
             for i in 0..in_len {
                 let j0 = ((i as u64 * out_len as u64) / in_len as u64) as u32;
                 let i_f = i as f64;
@@ -889,8 +1037,8 @@ impl AxisResampler {
                     sums[j0 as usize + 1] += w1;
                 }
             }
-            down_n0.reserve(in_len);
-            down_n1.reserve(in_len);
+            down_n0.try_reserve_exact(in_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
+            down_n1.try_reserve_exact(in_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
             for i in 0..in_len {
                 let j0 = down_j0[i] as usize;
                 let s0 = sums[j0];
@@ -904,7 +1052,7 @@ impl AxisResampler {
                 }
             }
         }
-        AxisResampler {
+        Ok(AxisResampler {
             in_len,
             out_len,
             k,
@@ -913,8 +1061,8 @@ impl AxisResampler {
             up_i0,
             up_frac,
             up_need,
-            prev: if mode == AxisMode::Upscale { vec![0.0; k] } else { Vec::new() },
-            curr: if mode == AxisMode::Upscale { vec![0.0; k] } else { Vec::new() },
+            prev: if mode == AxisMode::Upscale { Self::try_zeroed(k, 0.0f32, "缩放")? } else { Vec::new() },
+            curr: if mode == AxisMode::Upscale { Self::try_zeroed(k, 0.0f32, "缩放")? } else { Vec::new() },
             has_curr: false,
             up_in_pos: 0,
             next_out: 0,
@@ -928,8 +1076,8 @@ impl AxisResampler {
             down_w1,
             down_n0,
             down_n1,
-            out_buf: vec![0.0; k],
-        }
+            out_buf: Self::try_zeroed(k, 0.0f32, "缩放")?,
+        })
     }
 
     /// Fast area-downscale of an interleaved RGBA row (k = 4) using
@@ -1220,9 +1368,43 @@ impl OutputSink {
 // Sample conversion
 // ---------------------------------------------------------------------------
 
-trait SampleVal: Copy {
+trait SampleVal: Copy + Default {
     fn norm(self) -> f32;
     fn to_u8(self) -> u8;
+    fn from_norm(v: f32) -> Self;
+
+    fn apply_cmyk_icc(
+        transform: &IccTransform,
+        row: &[Self],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError>;
+
+    fn apply_rgb_icc(
+        transform: &IccTransform,
+        row: &[Self],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError>;
+
+    fn apply_gray_icc(
+        transform: &IccTransform,
+        row: &[Self],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError>;
 }
 
 impl SampleVal for u8 {
@@ -1234,6 +1416,68 @@ impl SampleVal for u8 {
     #[inline(always)]
     fn to_u8(self) -> u8 {
         self
+    }
+
+    #[inline(always)]
+    fn from_norm(v: f32) -> Self {
+        (clamp01(v) * 255.0 + 0.5) as u8
+    }
+
+    fn apply_cmyk_icc(
+        transform: &IccTransform,
+        row: &[u8],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit8(t) => apply_cmyk_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u8_in, &mut scratch.u8_out,
+            ),
+            IccTransform::Bit16(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
+    }
+
+    fn apply_rgb_icc(
+        transform: &IccTransform,
+        row: &[u8],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit8(t) => apply_rgb_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u8_in, &mut scratch.u8_out,
+            ),
+            IccTransform::Bit16(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
+    }
+
+    fn apply_gray_icc(
+        transform: &IccTransform,
+        row: &[u8],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit8(t) => apply_gray_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u8_in, &mut scratch.u8_out,
+            ),
+            IccTransform::Bit16(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
     }
 }
 
@@ -1248,6 +1492,213 @@ impl SampleVal for u16 {
         // Round to nearest 8-bit value instead of dropping the low byte.
         ((self as u32 * 255 + 32767) / 65535) as u8
     }
+
+    #[inline(always)]
+    fn from_norm(v: f32) -> Self {
+        (clamp01(v) * 65535.0 + 0.5) as u16
+    }
+
+    fn apply_cmyk_icc(
+        transform: &IccTransform,
+        row: &[u16],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit16(t) => apply_cmyk_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u16_in, &mut scratch.u16_out,
+            ),
+            IccTransform::Bit8(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
+    }
+
+    fn apply_rgb_icc(
+        transform: &IccTransform,
+        row: &[u16],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit16(t) => apply_rgb_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u16_in, &mut scratch.u16_out,
+            ),
+            IccTransform::Bit8(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
+    }
+
+    fn apply_gray_icc(
+        transform: &IccTransform,
+        row: &[u16],
+        w: usize,
+        stride: usize,
+        has_alpha: bool,
+        assoc: bool,
+        out: &mut [f32],
+        scratch: &mut IccScratch,
+    ) -> Result<(), CoreError> {
+        match transform {
+            IccTransform::Bit16(t) => apply_gray_icc_row(
+                t.as_ref(), row, w, stride, has_alpha, assoc, out,
+                &mut scratch.u16_in, &mut scratch.u16_out,
+            ),
+            IccTransform::Bit8(_) => Err(decode_err("TIFF ICC 位深不匹配")),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cmyk_icc_row<T: SampleVal>(
+    transform: &dyn TransformExecutor<T>,
+    row: &[T],
+    w: usize,
+    stride: usize,
+    has_alpha: bool,
+    assoc: bool,
+    out: &mut [f32],
+    src: &mut [T],
+    dst: &mut [T],
+) -> Result<(), CoreError> {
+    if src.len() < w * 4 || dst.len() < w * 3 {
+        return Err(decode_err("TIFF 色彩转换缓冲区不足"));
+    }
+    for x in 0..w {
+        let s = &row[x * stride..x * stride + stride];
+        let a = if has_alpha { clamp01(s[4].norm()) } else { 1.0 };
+        // Associated alpha stores colour samples premultiplied. ICC
+        // transforms expect straight samples, so un-premultiply first and
+        // re-premultiply after the transform below.
+        let inv = if assoc && a > 1e-6 { 1.0 / a } else { 1.0 };
+        let base = x * 4;
+        for c in 0..4 {
+            let v = if assoc { clamp01(s[c].norm() * inv) } else { clamp01(s[c].norm()) };
+            src[base + c] = T::from_norm(v);
+        }
+    }
+    transform
+        .transform(&src[..w * 4], &mut dst[..w * 3])
+        .map_err(|_| decode_err("TIFF ICC 颜色转换失败"))?;
+    for x in 0..w {
+        let a = if has_alpha {
+            clamp01(row[x * stride + 4].norm())
+        } else {
+            1.0
+        };
+        let rb = x * 3;
+        let r = dst[rb].norm();
+        let g = dst[rb + 1].norm();
+        let b = dst[rb + 2].norm();
+        let ob = x * 4;
+        out[ob] = clamp01(r * a);
+        out[ob + 1] = clamp01(g * a);
+        out[ob + 2] = clamp01(b * a);
+        out[ob + 3] = a;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rgb_icc_row<T: SampleVal>(
+    transform: &dyn TransformExecutor<T>,
+    row: &[T],
+    w: usize,
+    stride: usize,
+    has_alpha: bool,
+    assoc: bool,
+    out: &mut [f32],
+    src: &mut [T],
+    dst: &mut [T],
+) -> Result<(), CoreError> {
+    if src.len() < w * 3 || dst.len() < w * 3 {
+        return Err(decode_err("TIFF 色彩转换缓冲区不足"));
+    }
+    for x in 0..w {
+        let s = &row[x * stride..x * stride + stride];
+        let a = if has_alpha { clamp01(s[3].norm()) } else { 1.0 };
+        let inv = if assoc && a > 1e-6 { 1.0 / a } else { 1.0 };
+        let base = x * 3;
+        for c in 0..3 {
+            let v = if assoc { clamp01(s[c].norm() * inv) } else { clamp01(s[c].norm()) };
+            src[base + c] = T::from_norm(v);
+        }
+    }
+    transform
+        .transform(&src[..w * 3], &mut dst[..w * 3])
+        .map_err(|_| decode_err("TIFF ICC 颜色转换失败"))?;
+    for x in 0..w {
+        let a = if has_alpha {
+            clamp01(row[x * stride + 3].norm())
+        } else {
+            1.0
+        };
+        let rb = x * 3;
+        let r = dst[rb].norm();
+        let g = dst[rb + 1].norm();
+        let b = dst[rb + 2].norm();
+        let ob = x * 4;
+        out[ob] = clamp01(r * a);
+        out[ob + 1] = clamp01(g * a);
+        out[ob + 2] = clamp01(b * a);
+        out[ob + 3] = a;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_gray_icc_row<T: SampleVal>(
+    transform: &dyn TransformExecutor<T>,
+    row: &[T],
+    w: usize,
+    stride: usize,
+    has_alpha: bool,
+    assoc: bool,
+    out: &mut [f32],
+    src: &mut [T],
+    dst: &mut [T],
+) -> Result<(), CoreError> {
+    if src.len() < w || dst.len() < w * 3 {
+        return Err(decode_err("TIFF 色彩转换缓冲区不足"));
+    }
+    for x in 0..w {
+        let s = &row[x * stride..x * stride + stride];
+        let g = s[0].norm();
+        let a = if has_alpha { clamp01(s[1].norm()) } else { 1.0 };
+        let straight = if assoc {
+            if a > 1e-6 { clamp01(g / a) } else { 0.0 }
+        } else {
+            clamp01(g)
+        };
+        src[x] = T::from_norm(straight);
+    }
+    transform
+        .transform(&src[..w], &mut dst[..w * 3])
+        .map_err(|_| decode_err("TIFF ICC 颜色转换失败"))?;
+    for x in 0..w {
+        let a = if has_alpha {
+            clamp01(row[x * stride + 1].norm())
+        } else {
+            1.0
+        };
+        let rb = x * 3;
+        let r = dst[rb].norm();
+        let g = dst[rb + 1].norm();
+        let b = dst[rb + 2].norm();
+        let ob = x * 4;
+        out[ob] = clamp01(r * a);
+        out[ob + 1] = clamp01(g * a);
+        out[ob + 2] = clamp01(b * a);
+        out[ob + 3] = a;
+    }
+    Ok(())
 }
 
 fn convert_row_samples<T: SampleVal>(
@@ -1255,97 +1706,35 @@ fn convert_row_samples<T: SampleVal>(
     w: usize,
     spec: &TiffSpec,
     out: &mut [f32],
-    cmyk_scratch: &mut [u8],
-    rgb_scratch: &mut [u8],
+    icc_scratch: &mut IccScratch,
 ) -> Result<(), CoreError> {
     let stride = spec.decoder_samples;
     let assoc = spec.associated_alpha;
     if let Some(transform) = spec.cmyk_icc.as_ref() {
         if matches!(spec.mode, ColorMode::Cmyk | ColorMode::CmykA) {
-            if cmyk_scratch.len() < w * 4 || rgb_scratch.len() < w * 3 {
-                return Err(decode_err("TIFF 色彩转换缓冲区不足"));
-            }
-            for x in 0..w {
-                let s = &row[x * stride..x * stride + stride];
-                let base = x * 4;
-                cmyk_scratch[base] = s[0].to_u8();
-                cmyk_scratch[base + 1] = s[1].to_u8();
-                cmyk_scratch[base + 2] = s[2].to_u8();
-                cmyk_scratch[base + 3] = s[3].to_u8();
-            }
-            if transform
-                .transform(&cmyk_scratch[..w * 4], &mut rgb_scratch[..w * 3])
-                .is_ok()
-            {
-                for x in 0..w {
-                    let a = if spec.mode == ColorMode::CmykA {
-                        let s = &row[x * stride..x * stride + stride];
-                        clamp01(s[4].norm())
-                    } else {
-                        1.0
-                    };
-                    let rb = x * 3;
-                    let r = rgb_scratch[rb] as f32 * (1.0 / 255.0);
-                    let g = rgb_scratch[rb + 1] as f32 * (1.0 / 255.0);
-                    let b = rgb_scratch[rb + 2] as f32 * (1.0 / 255.0);
-                    let ob = x * 4;
-                    let (pr, pg, pb) = if !assoc && a < 1.0 {
-                        (r * a, g * a, b * a)
-                    } else {
-                        (clamp01(r), clamp01(g), clamp01(b))
-                    };
-                    out[ob] = pr;
-                    out[ob + 1] = pg;
-                    out[ob + 2] = pb;
-                    out[ob + 3] = a;
-                }
-                return Ok(());
-            }
+            let has_alpha = spec.mode == ColorMode::CmykA;
+            return T::apply_cmyk_icc(
+                transform, row, w, stride, has_alpha, assoc, out, icc_scratch,
+            );
         }
     }
     if let Some(transform) = spec.rgb_icc.as_ref() {
         if matches!(spec.mode, ColorMode::Rgb | ColorMode::Rgba) {
-            if cmyk_scratch.len() < w * 3 || rgb_scratch.len() < w * 3 {
-                return Err(decode_err("TIFF 色彩转换缓冲区不足"));
-            }
-            for x in 0..w {
-                let s = &row[x * stride..x * stride + stride];
-                let base = x * 3;
-                cmyk_scratch[base] = s[0].to_u8();
-                cmyk_scratch[base + 1] = s[1].to_u8();
-                cmyk_scratch[base + 2] = s[2].to_u8();
-            }
-            if transform
-                .transform(&cmyk_scratch[..w * 3], &mut rgb_scratch[..w * 3])
-                .is_ok()
-            {
-                for x in 0..w {
-                    let a = if spec.mode == ColorMode::Rgba {
-                        let s = &row[x * stride..x * stride + stride];
-                        clamp01(s[3].norm())
-                    } else {
-                        1.0
-                    };
-                    let rb = x * 3;
-                    let r = rgb_scratch[rb] as f32 * (1.0 / 255.0);
-                    let g = rgb_scratch[rb + 1] as f32 * (1.0 / 255.0);
-                    let b = rgb_scratch[rb + 2] as f32 * (1.0 / 255.0);
-                    let ob = x * 4;
-                    let (pr, pg, pb) = if !assoc && a < 1.0 {
-                        (r * a, g * a, b * a)
-                    } else {
-                        (clamp01(r), clamp01(g), clamp01(b))
-                    };
-                    out[ob] = pr;
-                    out[ob + 1] = pg;
-                    out[ob + 2] = pb;
-                    out[ob + 3] = a;
-                }
-                return Ok(());
-            }
+            let has_alpha = spec.mode == ColorMode::Rgba;
+            return T::apply_rgb_icc(
+                transform, row, w, stride, has_alpha, assoc, out, icc_scratch,
+            );
         }
     }
-    if spec.cmyk_icc.is_none() && spec.rgb_icc.is_none() {
+    if let Some(transform) = spec.gray_icc.as_ref() {
+        if matches!(spec.mode, ColorMode::Gray | ColorMode::GrayA) {
+            let has_alpha = spec.mode == ColorMode::GrayA;
+            return T::apply_gray_icc(
+                transform, row, w, stride, has_alpha, assoc, out, icc_scratch,
+            );
+        }
+    }
+    if spec.cmyk_icc.is_none() && spec.rgb_icc.is_none() && spec.gray_icc.is_none() {
         let inv = 1.0f32 / 255.0;
         match spec.mode {
             ColorMode::Gray => {
@@ -1421,21 +1810,39 @@ fn convert_row_samples<T: SampleVal>(
                 ((1.0 - c) * k, (1.0 - m) * k, (1.0 - y) * k, 1.0)
             }
             ColorMode::CmykA => {
-                let c = clamp01(s[0].norm());
-                let m = clamp01(s[1].norm());
-                let y = clamp01(s[2].norm());
-                let k = 1.0 - clamp01(s[3].norm());
                 let a = clamp01(s[4].norm());
-                ((1.0 - c) * k, (1.0 - m) * k, (1.0 - y) * k, a)
+                let inv = if assoc && a > 1e-6 { 1.0 / a } else { 1.0 };
+                let c = clamp01(s[0].norm() * inv);
+                let m = clamp01(s[1].norm() * inv);
+                let y = clamp01(s[2].norm() * inv);
+                let k = 1.0 - clamp01(s[3].norm() * inv);
+                let r = (1.0 - c) * k;
+                let g = (1.0 - m) * k;
+                let b = (1.0 - y) * k;
+                if assoc {
+                    (r * a, g * a, b * a, a)
+                } else {
+                    (r, g, b, a)
+                }
             }
             ColorMode::YCbCr => {
-                let y = s[0].norm();
-                let cb = s[1].norm() - 0.5;
-                let cr = s[2].norm() - 0.5;
+                // TIFF 6.0 YCbCr conversion using the file's luma coefficients
+                // and ReferenceBlackWhite ranges (BT.601 full-range defaults).
+                let raw_y = s[0].to_u8() as f32;
+                let raw_cb = s[1].to_u8() as f32;
+                let raw_cr = s[2].to_u8() as f32;
+                let [yb, yw, cbb, cbw, crb, crw] = spec.ycbcr_ref_bw;
+                let y = (raw_y - yb) * 255.0 / (yw - yb).max(1e-6);
+                let cb = (raw_cb - cbb) * 127.0 / (cbw - cbb).max(1e-6);
+                let cr = (raw_cr - crb) * 127.0 / (crw - crb).max(1e-6);
+                let [lr, lg, lb] = spec.ycbcr_coeffs;
+                let r = cr * (2.0 - 2.0 * lr) + y;
+                let b = cb * (2.0 - 2.0 * lb) + y;
+                let g = (y - lr * r - lb * b) / lg.max(1e-6);
                 (
-                    clamp01(y + 1.402 * cr),
-                    clamp01(y - 0.344136 * cb - 0.714136 * cr),
-                    clamp01(y + 1.772 * cb),
+                    clamp01(r / 255.0),
+                    clamp01(g / 255.0),
+                    clamp01(b / 255.0),
                     1.0,
                 )
             }
@@ -1498,8 +1905,7 @@ impl ChunkData {
         row: usize,
         spec: &TiffSpec,
         out: &mut [f32],
-        cmyk_scratch: &mut [u8],
-        rgb_scratch: &mut [u8],
+        icc_scratch: &mut IccScratch,
     ) -> Result<(), CoreError> {
         match self {
             ChunkData::U8 { data, w, h } => {
@@ -1516,8 +1922,7 @@ impl ChunkData {
                     *w,
                     spec,
                     out,
-                    cmyk_scratch,
-                    rgb_scratch,
+                    icc_scratch,
                 )
             }
             ChunkData::U16 { data, w, h } => {
@@ -1534,8 +1939,7 @@ impl ChunkData {
                     *w,
                     spec,
                     out,
-                    cmyk_scratch,
-                    rgb_scratch,
+                    icc_scratch,
                 )
             }
         }
@@ -1576,6 +1980,8 @@ struct TileBandSink {
     transposed: bool,
     band: Vec<u8>,
     band_start: usize,
+    col_tx0: usize,
+    col_tx1: usize,
     bundle: TileBundle,
     error: Option<String>,
 }
@@ -1642,6 +2048,8 @@ impl TileBandSink {
             transposed,
             band,
             band_start: 0,
+            col_tx0: 0,
+            col_tx1: usize::MAX,
             bundle,
             error: None,
         })
@@ -1676,8 +2084,10 @@ impl TileBandSink {
         if local + 1 == self.tile || y + 1 == self.height {
             let band_h = local + 1;
             let cols = self.width.div_ceil(self.tile);
+            let tx_start = self.col_tx0.min(cols);
+            let tx_end = self.col_tx1.min(cols);
             let src_stride = self.width * ch;
-            for tx in 0..cols {
+            for tx in tx_start..tx_end {
                 let x0 = tx * self.tile;
                 let tw = (self.width - x0).min(self.tile);
                 let mut raw = vec![0u8; tw * band_h * ch];
@@ -1827,8 +2237,8 @@ impl Pipeline {
         let mut gather = Vec::new();
         gather.try_reserve_exact(gather_len).map_err(|_| decode_err("缩放缓冲区内存不足"))?;
         gather.resize(gather_len, 0.0f32);
-        let row_res = AxisResampler::new(row_in, row_out, 4);
-        let col_res = AxisResampler::new(col_in, col_out, gather_len);
+        let row_res = AxisResampler::new(row_in, row_out, 4)?;
+        let col_res = AxisResampler::new(col_in, col_out, gather_len)?;
         Ok(Pipeline {
             in_w,
             in_h,
@@ -1979,28 +2389,7 @@ fn process_chunks(
         ChunkType::Strip => raw_w,
         ChunkType::Tile => raw_w.max(decoder.chunk_dimensions().0 as usize),
     };
-    let need_cmyk_icc =
-        spec.cmyk_icc.is_some() && matches!(spec.mode, ColorMode::Cmyk | ColorMode::CmykA);
-    let need_rgb_icc =
-        spec.rgb_icc.is_some() && matches!(spec.mode, ColorMode::Rgb | ColorMode::Rgba);
-    let mut cmyk_scratch = if need_cmyk_icc || need_rgb_icc {
-        let mut v = Vec::new();
-        v.try_reserve_exact(scratch_width.saturating_mul(4))
-            .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
-        v.resize(scratch_width.saturating_mul(4), 0u8);
-        v
-    } else {
-        Vec::new()
-    };
-    let mut rgb_scratch = if need_cmyk_icc || need_rgb_icc {
-        let mut v = Vec::new();
-        v.try_reserve_exact(scratch_width.saturating_mul(3))
-            .map_err(|_| decode_err("TIFF 色彩转换缓冲区不足"))?;
-        v.resize(scratch_width.saturating_mul(3), 0u8);
-        v
-    } else {
-        Vec::new()
-    };
+    let mut icc_scratch = IccScratch::new(spec, scratch_width)?;
     match chunk_type {
         ChunkType::Strip => {
             let strip_count = decoder.strip_count().map_err(decode_err_detail)?;
@@ -2023,12 +2412,12 @@ fn process_chunks(
                 let chunk = ChunkData::from_result(res, dw, dh, spec)?;
                 if pipeline.raw_desc {
                     for ly in (0..dh).rev() {
-                        chunk.convert_row(ly, spec, &mut raw_rgba, &mut cmyk_scratch, &mut rgb_scratch)?;
+                        chunk.convert_row(ly, spec, &mut raw_rgba, &mut icc_scratch)?;
                         pipeline.process_raw_row(&raw_rgba);
                     }
                 } else {
                     for ly in 0..dh {
-                        chunk.convert_row(ly, spec, &mut raw_rgba, &mut cmyk_scratch, &mut rgb_scratch)?;
+                        chunk.convert_row(ly, spec, &mut raw_rgba, &mut icc_scratch)?;
                         pipeline.process_raw_row(&raw_rgba);
                     }
                 }
@@ -2087,8 +2476,7 @@ fn process_chunks(
                             ly,
                             spec,
                             &mut raw_rgba[x0 * 4..(x0 + seg_w) * 4],
-                            &mut cmyk_scratch,
-                            &mut rgb_scratch,
+                            &mut icc_scratch,
                         )?;
                     }
                     pipeline.process_raw_row(&raw_rgba);
